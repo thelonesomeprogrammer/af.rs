@@ -6,6 +6,7 @@
 pub mod action;
 pub mod classify;
 pub mod config;
+pub mod extras;
 pub mod identify;
 pub mod journal;
 pub mod meta;

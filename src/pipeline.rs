@@ -10,6 +10,7 @@ use regex::Regex;
 use crate::action::{Executor, Outcome, SkipReason};
 use crate::classify::{FileClass, classify, ext_lower};
 use crate::config::{Action, Config, Kind, Watch};
+use crate::extras;
 use crate::identify::{self, Ident};
 use crate::journal::{self, Journal};
 use crate::meta::Metadata;
@@ -197,7 +198,8 @@ impl Engine {
                 self.process_tree(widx, &e, report);
             }
         } else if meta.is_file() {
-            let result = match self.process_file(widx, path) {
+            let mut extra = Vec::new();
+            let result = match self.process_file(widx, path, &mut extra) {
                 Ok(r) => r,
                 Err(e) => EventResult::Error(format!("{e:#}")),
             };
@@ -205,12 +207,18 @@ impl Engine {
                 src: path.into(),
                 result,
             });
+            report.events.extend(extra);
         }
         // Symlinks and special files are ignored on purpose (no loops, no devices).
     }
 
-    /// Process a single file.
-    pub fn process_file(&mut self, widx: usize, file: &Path) -> Result<EventResult> {
+    /// Process a single file; events for sidecars that moved with it go to `extra_events`.
+    pub fn process_file(
+        &mut self,
+        widx: usize,
+        file: &Path,
+        extra_events: &mut Vec<Event>,
+    ) -> Result<EventResult> {
         if is_partial(file) {
             return Ok(EventResult::Ignored("incomplete download".into()));
         }
@@ -240,9 +248,35 @@ impl Engine {
                 }
             }
         };
+        let kind = match &ident {
+            Ident::Matched { kind, .. } => *kind,
+            Ident::Ignored(_) => unreachable!(),
+        };
         let rel = identify::destination(&ident, w.format.as_ref(), file).expect("matched")?;
         let dst = w.output.join(rel);
-        self.place(widx, file, &dst, fp, &mut None)
+        let mut batch = None;
+        let main = self.place(widx, file, &dst, fp, &mut batch)?;
+
+        // Sidecars follow the main file to wherever it actually went.
+        let placed = match &main {
+            EventResult::Outcome(Outcome::Done { dst, .. } | Outcome::Planned { dst, .. }) => {
+                Some(dst.clone())
+            }
+            _ => None,
+        };
+        if let Some(main_dst) = placed {
+            for (src, target) in extras::find(file, kind) {
+                let result = match journal::fingerprint(&src) {
+                    Some(fp) if self.journal.already_processed(&src, fp).is_none() => self
+                        .place(widx, &src, &target.path(&main_dst), fp, &mut batch)
+                        .unwrap_or_else(|e| EventResult::Error(format!("{e:#}"))),
+                    Some(_) => continue,
+                    None => EventResult::Error("cannot stat".into()),
+                };
+                extra_events.push(Event { src, result });
+            }
+        }
+        Ok(main)
     }
 
     /// Put `file` at `dst` with the watch's action and conflict policy, and journal it in
