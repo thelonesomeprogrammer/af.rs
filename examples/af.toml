@@ -1,0 +1,53 @@
+# Example /config/af.toml. Every key is optional; defaults are shown.
+
+[general]
+settle_secs = 30          # a download must be unchanged this long before it is processed
+scan_interval_secs = 300  # rescan inputs periodically (0 = off)
+inotify = true            # set to false on NFS/SMB shares and rely on scanning
+action = "hardlink"       # hardlink | move | copy | symlink | test
+conflict = "skip"         # skip | overwrite | rename_suffix | replace_if_larger
+fallback_copy = true      # copy when hardlinking across filesystems is impossible
+journal = "/config/journal.jsonl"
+cache_dir = "/config/cache"
+
+[metadata]
+# tmdb_api_key = ""       # TMDB v3 key or v4 read token; empty = names from file names only
+language = "en-US"
+books_url = "https://api.bookinfo.pro"   # rreading-glasses; "" = offline
+timeout_secs = 15
+cache_ttl_hours = 168
+
+# One [[watch]] per input folder. The most specific input wins for nested folders.
+
+[[watch]]
+input = "/data/downloads/tv"
+output = "/data/media/tv"
+kind = "tv"
+# format = "{show}[ ({year})]/Season {season:02}/{show} - S{season:02}E{episode:02}[-E{episode_end:02}][ - {episode_title}]"
+
+[[watch]]
+input = "/data/downloads/movies"
+output = "/data/media/movies"
+kind = "movie"
+# format = "{title}[ ({year})]/{title}[ ({year})][ - pt{part}]"
+
+[[watch]]
+input = "/data/downloads/books"
+output = "/data/media/books"
+kind = "ebook"
+# format = "{author}/[{series}/]{title}"
+
+[[watch]]
+input = "/data/downloads/audiobooks"
+output = "/data/media/audiobooks"
+kind = "audiobook"
+# A format ending in "/" names a folder; files keep their own names inside it.
+# format = "{author}/[{series}/][{series_index} - ]{title}/"
+
+[[watch]]
+input = "/data/downloads/scans"
+output = "/data/documents"
+kind = "generic"
+match = '(?i)^invoice_(\d{4})-(\d{2})'
+format = "invoices/{1}/{2}/{original_name}"
+action = "copy"

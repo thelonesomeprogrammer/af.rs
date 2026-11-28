@@ -69,3 +69,34 @@ fn check_config_from_env_only() {
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(String::from_utf8_lossy(&o.stdout).contains("kind=tv"));
 }
+
+#[test]
+fn example_config_parses() {
+    let text =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/af.toml")).unwrap();
+    let cfg = afrs::config::Config::from_toml(&text).expect("examples/af.toml must stay valid");
+    assert_eq!(cfg.watch.len(), 5);
+    for w in &cfg.watch {
+        if let Some(f) = &w.format {
+            afrs::template::Template::parse(f).unwrap();
+        }
+    }
+    // The commented-out formats in the example are the built-in defaults.
+    for line in text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("# format = "))
+    {
+        let f = line.trim_matches('"');
+        afrs::template::Template::parse(f).unwrap();
+        let defaults = [
+            afrs::identify::TV_FORMAT,
+            afrs::identify::MOVIE_FORMAT,
+            afrs::identify::EBOOK_FORMAT,
+            afrs::identify::AUDIOBOOK_FORMAT,
+        ];
+        assert!(
+            defaults.contains(&f),
+            "example format is not a default: {f}"
+        );
+    }
+}
