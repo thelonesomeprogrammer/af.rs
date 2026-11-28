@@ -8,9 +8,10 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 
 use crate::action::{Executor, Outcome, SkipReason};
-use crate::config::{Action, Config, Kind, Watch};
+use crate::config::{Action, Config, Watch};
+use crate::identify::{self, Ident};
 use crate::journal::{self, Journal};
-use crate::template::{Template, Vars};
+use crate::template::Template;
 
 /// Extensions written by download clients while a file is incomplete.
 const PARTIAL_EXTS: &[&str] = &[
@@ -25,19 +26,6 @@ const PARTIAL_EXTS: &[&str] = &[
     "download",
     "dlpart",
 ];
-
-/// Result of identifying one file.
-#[derive(Debug, Clone)]
-pub enum Ident {
-    /// Rename the file using these variables and the watch's (or the default) format.
-    Matched {
-        kind: Kind,
-        vars: Vars,
-        default_format: &'static str,
-    },
-    /// Leave the file alone.
-    Ignored(String),
-}
 
 /// What happened to one source file.
 #[derive(Debug, Clone)]
@@ -223,29 +211,12 @@ impl Engine {
         }
 
         let w = &self.watches[widx];
-        let (vars, default_format) = match identify(w, file) {
-            Ident::Matched {
-                vars,
-                default_format,
-                ..
-            } => (vars, default_format),
-            Ident::Ignored(why) => return Ok(EventResult::Ignored(why)),
-        };
-        let parsed_default;
-        let template = match &w.format {
-            Some(t) => t,
-            None => {
-                parsed_default = Template::parse(default_format)?;
-                &parsed_default
-            }
-        };
-        let rel = if template.is_dir_format() {
-            template
-                .render_path(&vars, None)?
-                .join(file.file_name().unwrap_or_default())
-        } else {
-            template.render_path(&vars, vars.get("ext").map(String::as_str))?
-        };
+        let rel = file.strip_prefix(&w.input).unwrap_or(file);
+        let ident = identify::identify(w.cfg.kind, file, rel, w.pattern.as_ref());
+        if let Ident::Ignored(why) = ident {
+            return Ok(EventResult::Ignored(why));
+        }
+        let rel = identify::destination(&ident, w.format.as_ref(), file).expect("matched")?;
         let dst = w.output.join(rel);
         let action = self
             .action_override
@@ -278,54 +249,4 @@ fn is_partial(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| PARTIAL_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
-}
-
-/// Base variables every kind gets: `original_name` (file stem), `ext` and `parent`.
-pub fn base_vars(file: &Path) -> Vars {
-    let mut v = Vars::new();
-    if let Some(s) = file.file_stem().and_then(|s| s.to_str()) {
-        v.insert("original_name".into(), s.into());
-    }
-    if let Some(e) = file.extension().and_then(|s| s.to_str()) {
-        v.insert("ext".into(), e.into());
-    }
-    if let Some(p) = file
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-    {
-        v.insert("parent".into(), p.into());
-    }
-    v
-}
-
-fn identify(w: &WatchRt, file: &Path) -> Ident {
-    let name = file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let mut vars = base_vars(file);
-    if let Some(re) = &w.pattern {
-        let Some(caps) = re.captures(name) else {
-            return Ident::Ignored("does not match the watch's `match` pattern".into());
-        };
-        for (i, c) in caps.iter().enumerate().skip(1) {
-            if let Some(c) = c {
-                vars.insert(i.to_string(), c.as_str().to_string());
-            }
-        }
-        for n in re.capture_names().flatten() {
-            if let Some(c) = caps.name(n) {
-                vars.insert(n.to_string(), c.as_str().to_string());
-            }
-        }
-    }
-    match w.cfg.kind {
-        Kind::Generic => Ident::Matched {
-            kind: Kind::Generic,
-            vars,
-            default_format: "{original_name}",
-        },
-        other => Ident::Ignored(format!("kind `{other}` is not supported yet")),
-    }
 }

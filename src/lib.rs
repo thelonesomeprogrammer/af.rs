@@ -4,7 +4,10 @@
 //! library layout, using metadata parsed from file names and (optionally) looked up online.
 
 pub mod action;
+pub mod classify;
 pub mod config;
+pub mod identify;
 pub mod journal;
+pub mod parse;
 pub mod pipeline;
 pub mod template;
