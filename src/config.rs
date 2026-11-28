@@ -335,6 +335,11 @@ impl Config {
             {
                 errs.push(format!("{at}: invalid `match` regex: {e}"));
             }
+            if let Some(f) = &w.format
+                && let Err(e) = crate::template::Template::parse(f)
+            {
+                errs.push(format!("{at}: invalid `format`: {e}"));
+            }
         }
         if errs.is_empty() {
             Ok(())

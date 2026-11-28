@@ -4,7 +4,43 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+use afrs::action::Outcome;
 use afrs::config::Config;
+use afrs::journal::Undone;
+use afrs::pipeline::{Engine, EventResult, Report};
+
+fn print_report(report: &Report) {
+    for ev in &report.events {
+        let src = ev.src.display();
+        match &ev.result {
+            EventResult::Outcome(Outcome::Done {
+                action,
+                dst,
+                replaced,
+            }) => {
+                let r = if *replaced { " (replaced)" } else { "" };
+                println!("{action:<9} {src} -> {}{r}", dst.display());
+            }
+            EventResult::Outcome(Outcome::Planned { dst, replaces, .. }) => {
+                let r = if *replaces { " (would replace)" } else { "" };
+                println!("would     {src} -> {}{r}", dst.display());
+            }
+            EventResult::Outcome(Outcome::Skipped { dst, reason }) => {
+                println!("skipped   {src} -> {} ({reason})", dst.display());
+            }
+            EventResult::Ignored(why) => tracing::debug!("ignored {src}: {why}"),
+            EventResult::Error(e) => println!("error     {src}: {e}"),
+        }
+    }
+    eprintln!(
+        "{} done, {} planned, {} skipped, {} ignored, {} failed",
+        report.done(),
+        report.planned(),
+        report.skipped(),
+        report.ignored(),
+        report.errors()
+    );
+}
 
 /// af.rs: automatic file rename service.
 #[derive(Debug, Parser)]
@@ -97,9 +133,42 @@ fn run(cli: Cli) -> Result<()> {
             println!("  metadata: tmdb {tmdb}, books {books}");
             Ok(())
         }
-        Command::Watch | Command::Run { .. } | Command::Undo { .. } => {
+        Command::Run { paths, action } => {
+            let cfg = load_config(&cli)?;
+            let mut engine = Engine::new(cfg, *action)?;
+            let report = if paths.is_empty() {
+                engine.run_all()
+            } else {
+                engine.run_paths(paths)?
+            };
+            print_report(&report);
+            if report.errors() > 0 {
+                anyhow::bail!("{} file(s) failed", report.errors());
+            }
+            Ok(())
+        }
+        Command::Undo { last } => {
+            let cfg = load_config(&cli)?;
+            let exec = afrs::action::Executor::new(cfg.general.fallback_copy);
+            let mut journal = afrs::journal::Journal::open(&cfg.general.journal, true)?;
+            let undone = journal.undo(*last, &exec)?;
+            if undone.is_empty() {
+                println!("nothing to undo");
+            }
+            for u in undone {
+                match u {
+                    Undone::Removed(p) => println!("removed   {}", p.display()),
+                    Undone::MovedBack { from, to } => {
+                        println!("moved     {} -> {}", from.display(), to.display())
+                    }
+                    Undone::Missing(p) => println!("missing   {} (already gone)", p.display()),
+                }
+            }
+            Ok(())
+        }
+        Command::Watch => {
             let _cfg = load_config(&cli)?;
-            anyhow::bail!("not implemented yet")
+            anyhow::bail!("watch mode is not implemented yet; use `afrs run`")
         }
     }
 }
