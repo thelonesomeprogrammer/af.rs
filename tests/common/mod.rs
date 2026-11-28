@@ -38,9 +38,10 @@ impl Sandbox {
     /// `rest` is appended verbatim, with `$IN` and `$OUT` substituted.
     pub fn write_config(&self, general: &str, rest: &str) {
         let text = format!(
-            "[general]\nsettle_secs = 0\njournal = {:?}\ncache_dir = {:?}\n{general}\n{}",
+            "[general]\nsettle_secs = 0\njournal = {:?}\ncache_dir = {:?}\nreview_file = {:?}\n{general}\n{}",
             self.journal(),
             self.root().join("config/cache"),
+            self.root().join("config/review.json"),
             rest.replace("$IN", &self.input().display().to_string())
                 .replace("$OUT", &self.output().display().to_string()),
         );

@@ -20,10 +20,7 @@ fn engine(s: &Sandbox) -> Engine {
 
 fn tv_config(s: &Sandbox) {
     s.write_config(
-        &format!(
-            "uncertain = \"hold\"\nreview_file = {:?}",
-            s.root().join("config/review.json")
-        ),
+        "uncertain = \"hold\"",
         "[metadata]\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"tv\"\n",
     );
 }
