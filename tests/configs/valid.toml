@@ -1,0 +1,11 @@
+# Paths are relative to the crate root (where `cargo test` runs).
+[general]
+settle_secs = 1
+action = "test"
+journal = "target/test-journal.jsonl"
+cache_dir = "target/test-cache"
+
+[[watch]]
+input = "tests/fixtures/inbox"
+output = "target/test-library"
+kind = "auto"

@@ -1,0 +1,304 @@
+---
+source: tests/parse_snapshots.rs
+expression: out
+---
+
+## TV: SxxEyy
+The.Office.US.S02E05.Halloween.720p.WEB-DL.x264-GRP.mkv
+    => [tv] The Office US/Season 02/The Office US - S02E05 - Halloween.mkv
+Breaking.Bad.S05E14.Ozymandias.1080p.BluRay.x264-DEMAND.mkv
+    => [tv] Breaking Bad/Season 05/Breaking Bad - S05E14 - Ozymandias.mkv
+Game.of.Thrones.S08E06.The.Iron.Throne.2160p.AMZN.WEB-DL.DDP5.1.HDR.HEVC-NTb.mkv
+    => [tv] Game of Thrones/Season 08/Game of Thrones - S08E06 - The Iron Throne.mkv
+game.of.thrones.s01e01.720p.hdtv.x264-ctu.mkv
+    => [tv] Game of Thrones/Season 01/Game of Thrones - S01E01.mkv
+Better.Call.Saul.S06E13.Saul.Gone.1080p.AMC.WEB-DL.DDP5.1.H.264-NTb.mkv
+    => [tv] Better Call Saul/Season 06/Better Call Saul - S06E13 - Saul Gone.mkv
+The Mandalorian - S02E08 - Chapter 16 The Rescue.mkv
+    => [tv] The Mandalorian/Season 02/The Mandalorian - S02E08 - Chapter 16 The Rescue.mkv
+Stranger Things S04E09 Chapter Nine The Piggyback 2160p NF WEB-DL DDP5.1 Atmos DV HDR H.265-FLUX.mkv
+    => [tv] Stranger Things/Season 04/Stranger Things - S04E09 - Chapter Nine The Piggyback.mkv
+Severance.S01E01.Good.News.About.Hell.1080p.ATVP.WEB-DL.DDP5.1.H.264-NOSiViD.mkv
+    => [tv] Severance/Season 01/Severance - S01E01 - Good News About Hell.mkv
+the.last.of.us.s01e03.1080p.web.h264-cakes.mkv
+    => [tv] The Last of Us/Season 01/The Last of Us - S01E03.mkv
+House.of.the.Dragon.S02E01.REPACK.1080p.WEB.H264-SuccessfulCrab.mkv
+    => [tv] House of the Dragon/Season 02/House of the Dragon - S02E01.mkv
+Succession.S04E10.With.Open.Eyes.PROPER.1080p.HMAX.WEB-DL.DD5.1.x264-NTb.mkv
+    => [tv] Succession/Season 04/Succession - S04E10 - With Open Eyes.mkv
+Doctor.Who.2005.S01E01.Rose.DVDRip.XviD.avi
+    => [tv] Doctor Who (2005)/Season 01/Doctor Who - S01E01 - Rose.avi
+Doctor.Who.S13E01.The.Halloween.Apocalypse.1080p.mkv
+    => [tv] Doctor Who/Season 13/Doctor Who - S13E01 - The Halloween Apocalypse.mkv
+Marvels.Agents.of.S.H.I.E.L.D.S07E13.What.We.re.Fighting.For.1080p.mkv
+    => [tv] Marvels Agents of S.H.I.E.L.D/Season 07/Marvels Agents of S.H.I.E.L.D. - S07E13 - What We re Fighting For.mkv
+Law.and.Order.SVU.S25E01.720p.HDTV.x264-SYNCOPY.mkv
+    => [tv] Law and Order SVU/Season 25/Law and Order SVU - S25E01.mkv
+Grey's.Anatomy.S20E01.We've.Only.Just.Begun.1080p.HULU.WEB-DL.DDP5.1.H.264-NTb.mkv
+    => [tv] Grey's Anatomy/Season 20/Grey's Anatomy - S20E01 - We've Only Just Begun.mkv
+Its.Always.Sunny.in.Philadelphia.S16E08.1080p.WEB.H264-GLHF.mkv
+    => [tv] Its Always Sunny in Philadelphia/Season 16/Its Always Sunny in Philadelphia - S16E08.mkv
+The.Simpsons.S35E01.1080p.WEB.h264-ETHEL.mkv
+    => [tv] The Simpsons/Season 35/The Simpsons - S35E01.mkv
+Rick.and.Morty.S07E05.Unmortricken.1080p.AMZN.WEB-DL.DDP5.1.H.264-FLUX.mkv
+    => [tv] Rick and Morty/Season 07/Rick and Morty - S07E05 - Unmortricken.mkv
+Shogun.2024.S01E01.Anjin.2160p.DSNP.WEB-DL.DDP5.1.DV.HDR.H.265-FLUX.mkv
+    => [tv] Shogun (2024)/Season 01/Shogun - S01E01 - Anjin.mkv
+Fallout.S01E01.The.End.1080p.AMZN.WEB-DL.DDP5.1.Atmos.H.264-FLUX.mkv
+    => [tv] Fallout/Season 01/Fallout - S01E01 - The End.mkv
+The.Bear.S03E01.Tomorrow.1080p.HULU.WEB-DL.DDP5.1.H.264-FLUX.mkv
+    => [tv] The Bear/Season 03/The Bear - S03E01 - Tomorrow.mkv
+Only.Murders.in.the.Building.S03E01.720p.WEB.mkv
+    => [tv] Only Murders in the Building/Season 03/Only Murders in the Building - S03E01.mkv
+Ted.Lasso.S03E12.So.Long.Farewell.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.H.265-FLUX.mkv
+    => [tv] Ted Lasso/Season 03/Ted Lasso - S03E12 - So Long Farewell.mkv
+True.Detective.S04E06.Night.Country.Part.6.1080p.mkv
+    => [tv] True Detective/Season 04/True Detective - S04E06 - Night Country Part 6.mkv
+The.Wire.S01E01.The.Target.720p.BluRay.x264-SiNNERS.mkv
+    => [tv] The Wire/Season 01/The Wire - S01E01 - The Target.mkv
+Sherlock.S04E03.The.Final.Problem.1080p.BluRay.x265.mkv
+    => [tv] Sherlock/Season 04/Sherlock - S04E03 - The Final Problem.mkv
+Westworld.S01E10.1080p.BluRay.x265.10bit.HDR.mkv
+    => [tv] Westworld/Season 01/Westworld - S01E10.mkv
+The.Expanse.S06E06.Babylons.Ashes.1080p.AMZN.WEB-DL.mkv
+    => [tv] The Expanse/Season 06/The Expanse - S06E06 - Babylons Ashes.mkv
+Show.Name.S01E01.mkv
+    => [tv] Show Name/Season 01/Show Name - S01E01.mkv
+Show Name S1E1.mkv
+    => [tv] Show Name/Season 01/Show Name - S01E01.mkv
+show_name_s01e01_pilot.mp4
+    => [tv] Show Name/Season 01/Show Name - S01E01 - Pilot.mp4
+Show.Name.S01.E02.Second.Episode.mkv
+    => [tv] Show Name/Season 01/Show Name - S01E02 - Second Episode.mkv
+Show.Name.s2023e05.mkv
+    => [tv] Show Name/Season 2023/Show Name - S2023E05.mkv
+Show.Name.S00E01.Special.mkv
+    => [tv] Show Name/Season 00/Show Name - S00E01 - Special.mkv
+Show.Name.S01E100.mkv
+    => [tv] Show Name/Season 01/Show Name - S01E100.mkv
+Show.Name.S01E01.German.DL.1080p.BluRay.x264-GROUP.mkv
+    => [tv] Show Name/Season 01/Show Name - S01E01.mkv
+Show.Name.S01E01.MULTi.1080p.WEB.x264-GROUP.mkv
+    => [tv] Show Name/Season 01/Show Name - S01E01.mkv
+Show.Name.S01E01.INTERNAL.720p.HDTV.x264-GROUP.mkv
+    => [tv] Show Name/Season 01/Show Name - S01E01.mkv
+
+## TV: multi-episode
+Friends.S01E01E02.720p.BluRay.mkv
+    => [tv] Friends/Season 01/Friends - S01E01-E02.mkv
+Friends.S10E17-E18.The.Last.One.720p.mkv
+    => [tv] Friends/Season 10/Friends - S10E17-E18 - The Last One.mkv
+Show - S01E01-02 - Pilot.mkv
+    => [tv] Show/Season 01/Show - S01E01-E02 - Pilot.mkv
+Show.S01E01-E02-E03.mkv
+    => [tv] Show/Season 01/Show - S01E01-E03.mkv
+Show.S03E01.E02.mkv
+    => [tv] Show/Season 03/Show - S03E01-E02.mkv
+Show.2x05-2x06.mkv
+    => [tv] Show/Season 02/Show - S02E05-E06.mkv
+
+## TV: NxM and words
+Futurama 3x05 A Tale of Two Santas.avi
+    => [tv] Futurama/Season 03/Futurama - S03E05 - A Tale of Two Santas.avi
+futurama.1x01.space.pilot.3000.dvdrip.avi
+    => [tv] Futurama/Season 01/Futurama - S01E01 - Space Pilot 3000.avi
+Lost Season 2 Episode 3.mkv
+    => [tv] Lost/Season 02/Lost - S02E03.mkv
+Lost.Season.1.Episode.1.Pilot.mkv
+    => [tv] Lost/Season 01/Lost - S01E01 - Pilot.mkv
+Seinfeld - 5x12 - The Stall.avi
+    => [tv] Seinfeld/Season 05/Seinfeld - S05E12 - The Stall.avi
+
+## TV: daily shows
+The.Daily.Show.2024.05.01.Guest.Name.720p.WEB.h264-GRP.mkv
+    => [tv] The Daily Show/Season 2024/The Daily Show - 2024-05-01 - Guest Name.mkv
+Jimmy.Kimmel.2023.11.14.Matt.Damon.1080p.WEB.h264-JEBAITED.mkv
+    => [tv] Jimmy Kimmel/Season 2023/Jimmy Kimmel - 2023-11-14 - Matt Damon.mkv
+Last.Week.Tonight.with.John.Oliver.2024.02.18.1080p.WEB.h264-EDITH.mkv
+    => [tv] Last Week Tonight with John Oliver/Season 2024/Last Week Tonight with John Oliver - 2024-02-18.mkv
+The Tonight Show 2022-01-03 Guest.mkv
+    => [tv] The Tonight Show/Season 2022/The Tonight Show - 2022-01-03 - Guest.mkv
+
+## TV: anime absolute numbering
+[SubsPlease] Sousou no Frieren - 05 (1080p) [ABCD1234].mkv
+    => [tv] Sousou no Frieren/Sousou no Frieren - 05.mkv
+[Erai-raws] One Piece - 1071 [1080p][Multiple Subtitle].mkv
+    => [tv] One Piece/One Piece - 1071.mkv
+[HorribleSubs] Boku no Hero Academia - 88 [720p].mkv
+    => [tv] Boku no Hero Academia/Boku no Hero Academia - 88.mkv
+[Judas] Jujutsu Kaisen - 24v2 [1080p][HEVC x265 10bit].mkv
+    => [tv] Jujutsu Kaisen/Jujutsu Kaisen - 24.mkv
+Attack on Titan - 75 (BD 1080p).mkv
+    => [tv] Attack on Titan/Attack on Titan - 75.mkv
+[SubsPlease] Spy x Family - 37 (1080p) [E7AC2F7C].mkv
+    => [tv] Spy x Family/Spy x Family - 37.mkv
+
+## TV: season folders and packs
+Breaking Bad/Season 2/05 - Breakage.mkv
+    => [tv] Breaking Bad/Season 02/Breaking Bad - S02E05 - Breakage.mkv
+Breaking Bad/Season 02/E06.mkv
+    => [tv] Breaking Bad/Season 02/Breaking Bad - S02E06.mkv
+Breaking Bad/Season 3/Breaking.Bad.S03E07.One.Minute.720p.mkv
+    => [tv] Breaking Bad/Season 03/Breaking Bad - S03E07 - One Minute.mkv
+Breaking.Bad.S03.1080p.BluRay.x264-GRP/E07.mkv
+    => [tv] Breaking Bad/Season 03/Breaking Bad - S03E07.mkv
+Breaking.Bad.S04.1080p.BluRay.x264-GRP/breaking.bad.s04e01.1080p.bluray.x264-grp.mkv
+    => [tv] Breaking Bad/Season 04/Breaking Bad - S04E01.mkv
+The Office (2005)/Season 1/The.Office.S01E01.mkv
+    => [tv] The Office (2005)/Season 01/The Office - S01E01.mkv
+Doctor Who (2005)/Season 1/Doctor.Who.S01E01.mkv
+    => [tv] Doctor Who (2005)/Season 01/Doctor Who - S01E01.mkv
+The.Crown.S06.COMPLETE.1080p.NF.WEB-DL/The.Crown.S06E10.Sleep.Dearie.Sleep.1080p.mkv
+    => [tv] The Crown/Season 06/The Crown - S06E10 - Sleep Dearie Sleep.mkv
+Show Name/S01E02.mkv
+    => [tv] Show Name/Season 01/Show Name - S01E02.mkv
+Show Name/Season 1/Episode 3.mkv
+    => [tv] Show Name/Season 01/Show Name - S01E03.mkv
+Show Name/S2/2x04.mkv
+    => [tv] Show Name/Season 02/Show Name - S02E04.mkv
+Show Name/Staffel 1/01 - Pilot.mkv
+    => [tv] Show Name/Season 01/Show Name - S01E01 - Pilot.mkv
+Show.Name.Season.2.1080p.WEB/03.mkv
+    => [tv] Show Name/Season 02/Show Name - S02E03.mkv
+
+## Movies
+The.Matrix.1999.1080p.BluRay.x264-GRP.mkv
+    => [movie] The Matrix (1999)/The Matrix (1999).mkv
+Inception.2010.1080p.BluRay.x264-SPARKS.mkv
+    => [movie] Inception (2010)/Inception (2010).mkv
+Blade Runner 2049 (2017).mkv
+    => [movie] Blade Runner 2049 (2017)/Blade Runner 2049 (2017).mkv
+Blade.Runner.2049.2017.2160p.UHD.BluRay.x265.10bit.HDR.TrueHD.7.1.Atmos-SWTYBLZ.mkv
+    => [movie] Blade Runner 2049 (2017)/Blade Runner 2049 (2017).mkv
+2012.2009.720p.BluRay.mkv
+    => [movie] 2012 (2009)/2012 (2009).mkv
+1917.2019.2160p.WEB-DL.mkv
+    => [movie] 1917 (2019)/1917 (2019).mkv
+Oppenheimer.2023.IMAX.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX.mkv
+    => [movie] Oppenheimer (2023)/Oppenheimer (2023).mkv
+Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.Atmos.H.264-FLUX.mkv
+    => [movie] Dune Part Two (2024)/Dune Part Two (2024).mkv
+Spider-Man.Across.the.Spider-Verse.2023.1080p.WEB-DL.mkv
+    => [movie] Spider-Man Across the Spider-Verse (2023)/Spider-Man Across the Spider-Verse (2023).mkv
+Everything.Everywhere.All.at.Once.2022.1080p.BluRay.x264-PiGNUS.mkv
+    => [movie] Everything Everywhere All at Once (2022)/Everything Everywhere All at Once (2022).mkv
+The.Lord.of.the.Rings.The.Fellowship.of.the.Ring.2001.EXTENDED.1080p.BluRay.x264.mkv
+    => [movie] The Lord of the Rings The Fellowship of the Ring (2001)/The Lord of the Rings The Fellowship of the Ring (2001).mkv
+Star.Wars.Episode.IV.A.New.Hope.1977.1080p.BluRay.mkv
+    => [movie] Star Wars Episode IV A New Hope (1977)/Star Wars Episode IV A New Hope (1977).mkv
+Mission.Impossible.Dead.Reckoning.Part.One.2023.1080p.mkv
+    => [movie] Mission Impossible Dead Reckoning Part One (2023)/Mission Impossible Dead Reckoning Part One (2023).mkv
+Alien.1979.Directors.Cut.1080p.BluRay.x264.mkv
+    => [movie] Alien (1979)/Alien (1979).mkv
+Apocalypse.Now.1979.Final.Cut.2160p.UHD.BluRay.REMUX.mkv
+    => [movie] Apocalypse Now (1979)/Apocalypse Now (1979).mkv
+Parasite (2019) [1080p] [BluRay] [5.1] [YTS.MX].mp4
+    => [movie] Parasite (2019)/Parasite (2019).mp4
+Interstellar (2014) [2160p] [4K] [BluRay] [5.1] [YTS.MX].mkv
+    => [movie] Interstellar (2014)/Interstellar (2014).mkv
+Amélie.2001.1080p.BluRay.mkv
+    => [movie] Amélie (2001)/Amélie (2001).mkv
+Crouching.Tiger.Hidden.Dragon.2000.CHINESE.1080p.mkv
+    => [movie] Crouching Tiger Hidden Dragon (2000)/Crouching Tiger Hidden Dragon (2000).mkv
+Léon.The.Professional.1994.EXTENDED.1080p.mkv
+    => [movie] Léon The Professional (1994)/Léon The Professional (1994).mkv
+WALL-E.2008.1080p.BluRay.mkv
+    => [movie] WALL-E (2008)/WALL-E (2008).mkv
+Se7en.1995.REMASTERED.1080p.BluRay.mkv
+    => [movie] Se7en (1995)/Se7en (1995).mkv
+The.Good.the.Bad.and.the.Ugly.1966.1080p.mkv
+    => [movie] The Good the Bad and the Ugly (1966)/The Good the Bad and the Ugly (1966).mkv
+Mad.Max.Fury.Road.2015.BDRip.x264-SPARKS.mkv
+    => [movie] Mad Max Fury Road (2015)/Mad Max Fury Road (2015).mkv
+Avatar.The.Way.of.Water.2022.1080p.WEBRip.x264.mkv
+    => [movie] Avatar The Way of Water (2022)/Avatar The Way of Water (2022).mkv
+Barbie.2023.HDTS.x264.mp4
+    => [movie] Barbie (2023)/Barbie (2023).mp4
+Top.Gun.Maverick.2022.1080p.AMZN.WEB-DL.mkv
+    => [movie] Top Gun Maverick (2022)/Top Gun Maverick (2022).mkv
+Pulp Fiction 1994.avi
+    => [movie] Pulp Fiction (1994)/Pulp Fiction (1994).avi
+pulp.fiction.1994.dvdrip.xvid.avi
+    => [movie] Pulp Fiction (1994)/Pulp Fiction (1994).avi
+THE.DARK.KNIGHT.2008.1080P.BLURAY.X264.mkv
+    => [movie] The Dark Knight (2008)/The Dark Knight (2008).mkv
+Kill Bill (2003) - Part 1.mkv
+    => [movie] Kill Bill (2003)/Kill Bill (2003) - pt1.mkv
+Kill.Bill.Vol.2.2004.1080p.mkv
+    => [movie] Kill Bill Vol 2 (2004)/Kill Bill Vol 2 (2004).mkv
+The.Godfather.Part.II.1974.1080p.mkv
+    => [movie] The Godfather Part II (1974)/The Godfather Part II (1974).mkv
+Back to the Future (1985) cd1.avi
+    => [movie] Back to the Future (1985)/Back to the Future (1985) - pt1.avi
+Back to the Future (1985) cd2.avi
+    => [movie] Back to the Future (1985)/Back to the Future (1985) - pt2.avi
+Inception.2010.1080p.BluRay.x264-GRP/grp-inception-1080p.mkv
+    => [movie] Inception (2010)/Inception (2010).mkv
+Inception.2010.1080p.BluRay.x264-GRP/grp-inception-cd2.mkv
+    => [movie] Inception (2010)/Inception (2010) - pt2.mkv
+Arrival (2016)/Arrival (2016).mkv
+    => [movie] Arrival (2016)/Arrival (2016).mkv
+Some.Movie.1080p.WEB-DL.mkv
+    => [movie] Some Movie/Some Movie.mkv
+Movie Without Year.mp4
+    => [movie] Movie Without Year/Movie Without Year.mp4
+Up.2009.1080p.mkv
+    => [movie] Up (2009)/Up (2009).mkv
+It.2017.1080p.mkv
+    => [movie] It (2017)/It (2017).mkv
+X.2022.1080p.mkv
+    => [movie] X (2022)/X (2022).mkv
+Her.2013.1080p.mkv
+    => [movie] Her (2013)/Her (2013).mkv
+The.Thing.1982.1080p.mkv
+    => [movie] The Thing (1982)/The Thing (1982).mkv
+10.Cloverfield.Lane.2016.1080p.mkv
+    => [movie] 10 Cloverfield Lane (2016)/10 Cloverfield Lane (2016).mkv
+21.Jump.Street.2012.1080p.mkv
+    => [movie] 21 Jump Street (2012)/21 Jump Street (2012).mkv
+Sicario 2015 1080p BluRay DTS x264.mkv
+    => [movie] Sicario (2015)/Sicario (2015).mkv
+Godzilla.Minus.One.2023.JAPANESE.1080p.WEB-DL.mkv
+    => [movie] Godzilla Minus One (2023)/Godzilla Minus One (2023).mkv
+Monty.Python.and.the.Holy.Grail.1975.1080p.mkv
+    => [movie] Monty Python and the Holy Grail (1975)/Monty Python and the Holy Grail (1975).mkv
+Ocean's.Eleven.2001.1080p.mkv
+    => [movie] Ocean's Eleven (2001)/Ocean's Eleven (2001).mkv
+Star.Trek.II.The.Wrath.of.Khan.1982.Directors.Edition.1080p.mkv
+    => [movie] Star Trek II The Wrath of Khan (1982)/Star Trek II The Wrath of Khan (1982).mkv
+The.Shawshank.Redemption.1994.REMASTERED.2160p.mkv
+    => [movie] The Shawshank Redemption (1994)/The Shawshank Redemption (1994).mkv
+
+## Books and audiobooks (file names only; embedded metadata is tested in tests/books.rs)
+Brandon Sanderson - The Way of Kings.epub
+    => [ebook] Brandon Sanderson/The Way of Kings.epub
+Brandon Sanderson - Stormlight Archive 02 - Words of Radiance.epub
+    => [ebook] Brandon Sanderson/Stormlight Archive/Words of Radiance.epub
+Words of Radiance (The Stormlight Archive #2) - Brandon Sanderson.azw3
+    => [ebook] Brandon Sanderson/The Stormlight Archive/Words of Radiance.azw3
+Frank Herbert - Dune (Dune Chronicles, Book 1) (retail).mobi
+    => [ebook] Frank Herbert/Dune Chronicles/Dune.mobi
+The Hobbit by J.R.R. Tolkien.pdf
+    => [ebook] J.R.R. Tolkien/The Hobbit.pdf
+Terry Pratchett/Discworld/01 - The Colour of Magic.epub
+    => [ebook] Terry Pratchett/Discworld/The Colour of Magic.epub
+Andy Weir/Project Hail Mary.m4b
+    => [audiobook] Andy Weir/Project Hail Mary/Project Hail Mary.m4b
+Andy Weir - Project Hail Mary (2021) [B08G9PRS1K].m4b
+    => [audiobook] Andy Weir/Project Hail Mary/Andy Weir - Project Hail Mary (2021) [B08G9PRS1K].m4b
+andy weir - the martian.epub
+    => [ebook] Andy Weir/The Martian.epub
+Some Album/01 - Track.mp3
+    => IGNORED (audio file (use kind = "audiobook" for multi-file audiobooks))
+
+## Ignored
+Inception.2010.1080p.BluRay.x264-GRP/sample.mkv
+    => IGNORED (sample clip)
+Inception.2010.1080p.BluRay.x264-GRP/Sample/inception-sample.mkv
+    => IGNORED (sample clip)
+Inception.2010.1080p.BluRay.x264-GRP/inception.nfo
+    => IGNORED (unknown file type)
+Inception.2010.1080p.BluRay.x264-GRP/inception.en.srt
+    => IGNORED (subtitles are handled with their video)
+readme.txt
+    => IGNORED (unknown file type)

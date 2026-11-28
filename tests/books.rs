@@ -1,0 +1,298 @@
+//! Books and audiobooks: embedded metadata, folder grouping and rreading-glasses lookups.
+
+mod common;
+
+use std::io::Write;
+use std::path::Path;
+
+use afrs::meta::embedded;
+use common::*;
+use lofty::config::WriteOptions;
+use lofty::tag::{Accessor, ItemKey, Tag, TagExt, TagType};
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// A minimal EPUB with the given OPF `<metadata>` body.
+fn write_epub(path: &Path, metadata: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    z.start_file("mimetype", stored).unwrap();
+    z.write_all(b"application/epub+zip").unwrap();
+    z.start_file("META-INF/container.xml", stored).unwrap();
+    z.write_all(
+        br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+    )
+    .unwrap();
+    z.start_file("OEBPS/content.opf", stored).unwrap();
+    write!(
+        z,
+        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">{metadata}</metadata>
+<manifest/><spine/></package>"#
+    )
+    .unwrap();
+    z.finish().unwrap();
+}
+
+/// A tiny but valid MPEG-1 Layer III stream (silent frames), optionally with ID3v2 tags.
+fn write_mp3(path: &Path, tags: Option<(&str, &str, &str)>) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut frame = vec![0u8; 417];
+    frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+    std::fs::write(path, frame.repeat(20)).unwrap();
+    if let Some((album, artist, narrator)) = tags {
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_album(album.into());
+        tag.set_artist(artist.into());
+        tag.set_title("Chapter 1".into());
+        tag.insert_text(ItemKey::Composer, narrator.into());
+        tag.save_to_path(path, WriteOptions::default()).unwrap();
+    }
+}
+
+const WAY_OF_KINGS_OPF: &str = r#"
+<dc:title>The Way of Kings</dc:title>
+<dc:creator opf:role="aut">Brandon Sanderson</dc:creator>
+<dc:identifier opf:scheme="ISBN">9780765326355</dc:identifier>
+<meta name="calibre:series" content="The Stormlight Archive"/>
+<meta name="calibre:series_index" content="1"/>"#;
+
+fn offline(s: &Sandbox, kind: &str) {
+    s.write_config(
+        "action = \"hardlink\"",
+        &format!("[metadata]\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"{kind}\"\n"),
+    );
+}
+
+#[test]
+fn epub_fixture_metadata() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("x.epub");
+    write_epub(&p, WAY_OF_KINGS_OPF);
+    let m = embedded::epub(&p).unwrap();
+    assert_eq!(m.title.as_deref(), Some("The Way of Kings"));
+    assert_eq!(m.author.as_deref(), Some("Brandon Sanderson"));
+    assert_eq!(m.isbn.as_deref(), Some("9780765326355"));
+    assert_eq!(m.series.as_deref(), Some("The Stormlight Archive"));
+}
+
+#[test]
+fn mp3_fixture_tags() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("ch1.mp3");
+    write_mp3(&p, Some(("Project Hail Mary", "Andy Weir", "Ray Porter")));
+    let m = embedded::audio(&p).unwrap();
+    assert_eq!(m.title.as_deref(), Some("Project Hail Mary"));
+    assert_eq!(m.author.as_deref(), Some("Andy Weir"));
+    assert_eq!(m.narrator.as_deref(), Some("Ray Porter"));
+}
+
+#[test]
+fn ebooks_use_embedded_metadata_over_file_names() {
+    let s = Sandbox::new();
+    offline(&s, "auto");
+    write_epub(
+        &s.input().join("random-download-123.epub"),
+        WAY_OF_KINGS_OPF,
+    );
+    s.file("Andy Weir - The Martian (2011).mobi", b"mobi");
+    s.file("junk.epub", b"not a zip");
+    let o = s.afrs(&["run"]);
+    assert_eq!(
+        s.library(),
+        [
+            "Andy Weir/The Martian.mobi",
+            "Brandon Sanderson/The Stormlight Archive/The Way of Kings.epub",
+        ],
+        "{}",
+        stdout(&o)
+    );
+    // junk.epub has no author anywhere: reported, not guessed.
+    assert!(
+        stdout(&o).contains("junk.epub: variable `author` is not available"),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn audiobook_folder_moves_as_one_unit() {
+    let s = Sandbox::new();
+    offline(&s, "audiobook");
+    let book = s
+        .input()
+        .join("Brandon Sanderson/The Stormlight Archive/01 - The Way of Kings");
+    for i in 1..=10 {
+        write_mp3(&book.join(format!("Chapter {i:02}.mp3")), None);
+    }
+    s.file(
+        "Brandon Sanderson/The Stormlight Archive/01 - The Way of Kings/cover.jpg",
+        b"jpg",
+    );
+    // A second, tagged book split into disc folders.
+    let pm = s.input().join("pm");
+    write_mp3(
+        &pm.join("CD1/01.mp3"),
+        Some(("Project Hail Mary", "Andy Weir", "Ray Porter")),
+    );
+    write_mp3(
+        &pm.join("CD2/01.mp3"),
+        Some(("Project Hail Mary", "Andy Weir", "Ray Porter")),
+    );
+
+    let o = s.afrs(&["run"]);
+    assert_ok(&o);
+    let lib = s.library();
+    let wok: Vec<_> = lib
+        .iter()
+        .filter(|p| p.starts_with("Brandon Sanderson/"))
+        .collect();
+    assert_eq!(wok.len(), 11, "{lib:#?}");
+    assert!(lib.contains(
+        &"Brandon Sanderson/The Stormlight Archive/1 - The Way of Kings/Chapter 01.mp3".to_string()
+    ));
+    assert!(lib.contains(
+        &"Brandon Sanderson/The Stormlight Archive/1 - The Way of Kings/cover.jpg".to_string()
+    ));
+    assert!(
+        lib.contains(&"Andy Weir/Project Hail Mary/CD1/01.mp3".to_string()),
+        "{lib:#?}"
+    );
+    assert!(lib.contains(&"Andy Weir/Project Hail Mary/CD2/01.mp3".to_string()));
+
+    // One batch per book: a single undo removes the whole last book.
+    assert_ok(&s.afrs(&["undo"]));
+    let lib = s.library();
+    assert_eq!(lib.len(), 11, "{lib:#?}");
+}
+
+#[test]
+fn several_m4b_files_are_separate_books() {
+    let s = Sandbox::new();
+    offline(&s, "auto");
+    s.file("Andy Weir/Project Hail Mary.m4b", b"1");
+    s.file("Andy Weir/The Martian.m4b", b"2");
+    s.file("music/song.mp3", b"3");
+    assert_ok(&s.afrs(&["run"]));
+    assert_eq!(
+        s.library(),
+        [
+            "Andy Weir/Project Hail Mary/Project Hail Mary.m4b",
+            "Andy Weir/The Martian/The Martian.m4b"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readinglasses_isbn_redirect_chain() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/book/isbn/9780765326355"))
+        .respond_with(ResponseTemplate::new(303).insert_header("Location", "/book/7235533"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/book/7235533"))
+        .respond_with(
+            ResponseTemplate::new(303).insert_header("Location", "/author/38550?edition=7235533"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/author/38550"))
+        .and(query_param("edition", "7235533"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ForeignId": 38550,
+            "Name": "Brandon Sanderson",
+            "Works": [{
+                "ForeignId": 8134945,
+                "Title": "The Way of Kings (The Stormlight Archive, #1)",
+                "ReleaseDate": "2010-08-31T00:00:00Z",
+                "Series": [{
+                    "ForeignId": 49075,
+                    "Title": "The Stormlight Archive",
+                    "LinkItems": [{"ForeignWorkId": 8134945, "PositionInSeries": "1", "SeriesPosition": 1, "Primary": true}]
+                }]
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let s = Sandbox::new();
+    s.write_config(
+        "action = \"copy\"",
+        &format!(
+            "[metadata]\nbooks_url = \"{}\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"ebook\"\nformat = \"{{author}}/{{series}} {{series_index}} - {{title}} ({{year}})\"\n",
+            server.uri()
+        ),
+    );
+    // Sloppy embedded title; the ISBN finds the canonical record.
+    write_epub(
+        &s.input().join("wok.epub"),
+        r#"<dc:title>way of kings, the</dc:title><dc:identifier>urn:isbn:9780765326355</dc:identifier>"#,
+    );
+    let o = s.afrs(&["run"]);
+    assert_ok(&o);
+    assert_eq!(
+        s.library(),
+        ["Brandon Sanderson/The Stormlight Archive 1 - The Way of Kings (2010).epub"],
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readinglasses_search_for_audiobook() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .and(query_param("q", "Project Hail Mary Andy Weir"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"author": {"id": 6540057}, "bookId": 54493401, "workId": 1},
+            {"author": {"id": 6540057}, "bookId": 54493402, "workId": 2}
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // The first hit is a different book; it must be skipped.
+    Mock::given(method("GET"))
+        .and(path("/work/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ForeignId": 1, "Title": "A Study Guide", "Authors": [{"Name": "Someone Else"}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/work/2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ForeignId": 2, "Title": "Project Hail Mary", "ReleaseDate": "2021-05-04",
+            "Authors": [{"Name": "Andy Weir"}], "Series": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let s = Sandbox::new();
+    s.write_config(
+        "action = \"copy\"",
+        &format!(
+            "[metadata]\nbooks_url = \"{}\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"audiobook\"\nformat = \"{{author}}/{{title}} ({{year}})/\"\n",
+            server.uri()
+        ),
+    );
+    s.file("andy weir - project hail mary.m4b", b"m4b");
+    let o = s.afrs(&["run"]);
+    assert_ok(&o);
+    assert_eq!(
+        s.library(),
+        ["Andy Weir/Project Hail Mary (2021)/andy weir - project hail mary.m4b"],
+        "{}",
+        stderr(&o)
+    );
+}

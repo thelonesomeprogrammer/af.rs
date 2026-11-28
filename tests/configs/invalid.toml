@@ -1,0 +1,4 @@
+[[watch]]
+input = "tests/fixtures/does-not-exist"
+output = "target/test-library"
+match = "(unclosed"

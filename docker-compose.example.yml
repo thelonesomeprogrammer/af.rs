@@ -1,0 +1,31 @@
+# Copy to docker-compose.yml and adjust the paths.
+#
+# Hardlinks only work inside one filesystem, so mount the folder that holds BOTH your
+# downloads and your library as a single volume (/data), and point inputs and outputs
+# below it. Two separate mounts look like two filesystems, and hardlinking then falls back
+# to copying (or fails with fallback_copy = false).
+services:
+  afrs:
+    image: ghcr.io/thelonesomeprogrammer/af.rs:latest
+    container_name: afrs
+    restart: unless-stopped
+    # The user that owns your media files (`id -u`:`id -g` on the host).
+    user: "1000:1000"
+    environment:
+      # Either configure everything in ./config/af.toml ...
+      AF_CONFIG: /config/af.toml
+      # ... or, for a single folder, without a config file:
+      # AF_INPUT: /data/downloads/complete
+      # AF_OUTPUT: /data/media
+      # AF_KIND: auto
+      # AF_ACTION: hardlink
+      # AF_TMDB_API_KEY: "your TMDB key"   # optional: canonical titles and episode names
+      AF_LOG: afrs=info
+      # Review UI for the rare file afrs cannot identify by itself (optional):
+      # AF_WEB_LISTEN: 0.0.0.0:8080
+      # AF_WEB_PASSWORD: "change me"
+    # ports:
+    #   - "8080:8080"
+    volumes:
+      - ./config:/config     # af.toml, journal.jsonl (undo history), cache/
+      - /srv/data:/data      # downloads AND media on one filesystem
