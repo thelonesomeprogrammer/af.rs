@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 
 use crate::action::{Executor, Outcome, SkipReason};
-use crate::config::{Action, Config, Watch};
+use crate::classify::{FileClass, classify, ext_lower};
+use crate::config::{Action, Config, Kind, Watch};
 use crate::identify::{self, Ident};
 use crate::journal::{self, Journal};
 use crate::meta::Metadata;
@@ -170,6 +171,14 @@ impl Engine {
             }
         };
         if meta.is_dir() {
+            let w = &self.watches[widx];
+            if path != w.input
+                && matches!(w.cfg.kind, Kind::Audiobook | Kind::Auto)
+                && is_book_dir(path, w.cfg.kind)
+            {
+                self.process_audiobook_dir(widx, path, report);
+                return;
+            }
             let mut entries: Vec<PathBuf> = match fs::read_dir(path) {
                 Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
                 Err(e) => {
@@ -233,25 +242,192 @@ impl Engine {
         };
         let rel = identify::destination(&ident, w.format.as_ref(), file).expect("matched")?;
         let dst = w.output.join(rel);
+        self.place(widx, file, &dst, fp, &mut None)
+    }
+
+    /// Put `file` at `dst` with the watch's action and conflict policy, and journal it in
+    /// `batch` (a new batch is started on first use).
+    fn place(
+        &mut self,
+        widx: usize,
+        file: &Path,
+        dst: &Path,
+        fp: (u64, u64),
+        batch: &mut Option<u64>,
+    ) -> Result<EventResult> {
+        let w = &self.watches[widx];
         let action = self
             .action_override
             .unwrap_or_else(|| w.cfg.action(&self.cfg.general));
         let conflict = w.cfg.conflict(&self.cfg.general);
         let root = w.output.clone();
 
-        let outcome = self.exec.execute(file, &dst, action, conflict)?;
+        let outcome = self.exec.execute(file, dst, action, conflict)?;
         if let Outcome::Done {
             action,
             dst,
             replaced,
         } = &outcome
         {
-            let batch = self.journal.begin_batch();
+            let b = *batch.get_or_insert_with(|| self.journal.begin_batch());
             self.journal
-                .record(batch, *action, file, dst, &root, fp, *replaced)?;
+                .record(b, *action, file, dst, &root, fp, *replaced)?;
         }
         Ok(EventResult::Outcome(outcome))
     }
+
+    /// A multi-file audiobook: every file in the folder (including disc subfolders, covers and
+    /// cue sheets) moves as one unit into the book's library folder, keeping its relative path.
+    fn process_audiobook_dir(&mut self, widx: usize, dir: &Path, report: &mut Report) {
+        let mut files = Vec::new();
+        collect_files(dir, &mut files);
+        files.sort();
+        let mut pending = Vec::new();
+        for f in files {
+            if is_partial(&f) {
+                report.events.push(Event {
+                    src: f,
+                    result: EventResult::Ignored("incomplete download".into()),
+                });
+                continue;
+            }
+            match journal::fingerprint(&f) {
+                Some(fp) => match self.journal.already_processed(&f, fp) {
+                    Some(prev) => report.events.push(Event {
+                        src: f.clone(),
+                        result: EventResult::Outcome(Outcome::Skipped {
+                            dst: prev.dst.clone(),
+                            reason: SkipReason::AlreadyProcessed,
+                        }),
+                    }),
+                    None => pending.push((f, fp)),
+                },
+                None => report.events.push(Event {
+                    src: f,
+                    result: EventResult::Error("cannot stat".into()),
+                }),
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let Some(first_audio) = pending
+            .iter()
+            .map(|(f, _)| f)
+            .find(|f| classify(f) == FileClass::Audio)
+            .cloned()
+        else {
+            return;
+        };
+
+        let w = &self.watches[widx];
+        let rel_dir = dir.strip_prefix(&w.input).unwrap_or(dir);
+        let (vars, default_format) =
+            match identify::identify_audiobook_dir(dir, rel_dir, &first_audio) {
+                Ident::Matched {
+                    mut vars,
+                    default_format,
+                    ..
+                } => {
+                    self.meta.enrich(Kind::Audiobook, &mut vars);
+                    (vars, default_format)
+                }
+                Ident::Ignored(why) => {
+                    report.events.push(Event {
+                        src: dir.into(),
+                        result: EventResult::Ignored(why),
+                    });
+                    return;
+                }
+            };
+        let target = match &w.format {
+            Some(t) => t.render_path(&vars, None),
+            None => Template::parse(default_format)
+                .expect("valid default")
+                .render_path(&vars, None),
+        };
+        let target = match target {
+            Ok(t) => w.output.join(t),
+            Err(e) => {
+                report.events.push(Event {
+                    src: dir.into(),
+                    result: EventResult::Error(e.to_string()),
+                });
+                return;
+            }
+        };
+        let mut batch = None;
+        for (f, fp) in pending {
+            let dst = target.join(f.strip_prefix(dir).unwrap_or(&f));
+            let result = self
+                .place(widx, &f, &dst, fp, &mut batch)
+                .unwrap_or_else(|e| EventResult::Error(format!("{e:#}")));
+            report.events.push(Event { src: f, result });
+        }
+    }
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if is_hidden(&p) {
+            continue;
+        }
+        match e.file_type() {
+            Ok(t) if t.is_dir() => collect_files(&p, out),
+            Ok(t) if t.is_file() => out.push(p),
+            _ => {}
+        }
+    }
+}
+
+/// Single-file audiobook formats; several of them in one folder are separate books.
+fn is_single_file_book(p: &Path) -> bool {
+    matches!(ext_lower(p).as_deref(), Some("m4b" | "aax" | "aaxc"))
+}
+
+fn is_disc_dir(p: &Path) -> bool {
+    use std::sync::LazyLock;
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(cd|disc|disk|part)\s*\d+$").unwrap());
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| RE.is_match(n))
+}
+
+/// Is `dir` one multi-file audiobook? True when it directly holds audio chapters (for
+/// `kind = "auto"` only m4b/aax files count), or only disc folders (`CD1`, `Disc 2`) that do.
+fn is_book_dir(dir: &Path, kind: Kind) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    let (mut audio, mut single, mut discs, mut others) = (0, 0, Vec::new(), 0);
+    for e in rd.flatten() {
+        let p = e.path();
+        if is_hidden(&p) {
+            continue;
+        }
+        match e.file_type() {
+            Ok(t) if t.is_dir() && is_disc_dir(&p) => discs.push(p),
+            Ok(t) if t.is_dir() => others += 1,
+            Ok(t) if t.is_file() && classify(&p) == FileClass::Audio => {
+                if kind == Kind::Auto && !is_single_file_book(&p) {
+                    continue;
+                }
+                audio += 1;
+                if is_single_file_book(&p) {
+                    single += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if audio > 0 {
+        // Several .m4b files side by side are usually separate books.
+        return !(audio >= 2 && single == audio);
+    }
+    others == 0 && !discs.is_empty() && discs.iter().any(|d| is_book_dir(d, kind))
 }
 
 fn is_hidden(p: &Path) -> bool {

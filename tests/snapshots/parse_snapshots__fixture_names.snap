@@ -269,6 +269,28 @@ Star.Trek.II.The.Wrath.of.Khan.1982.Directors.Edition.1080p.mkv
 The.Shawshank.Redemption.1994.REMASTERED.2160p.mkv
     => [movie] The Shawshank Redemption (1994)/The Shawshank Redemption (1994).mkv
 
+## Books and audiobooks (file names only; embedded metadata is tested in tests/books.rs)
+Brandon Sanderson - The Way of Kings.epub
+    => [ebook] Brandon Sanderson/The Way of Kings.epub
+Brandon Sanderson - Stormlight Archive 02 - Words of Radiance.epub
+    => [ebook] Brandon Sanderson/Stormlight Archive/Words of Radiance.epub
+Words of Radiance (The Stormlight Archive #2) - Brandon Sanderson.azw3
+    => [ebook] Brandon Sanderson/The Stormlight Archive/Words of Radiance.azw3
+Frank Herbert - Dune (Dune Chronicles, Book 1) (retail).mobi
+    => [ebook] Frank Herbert/Dune Chronicles/Dune.mobi
+The Hobbit by J.R.R. Tolkien.pdf
+    => [ebook] J.R.R. Tolkien/The Hobbit.pdf
+Terry Pratchett/Discworld/01 - The Colour of Magic.epub
+    => [ebook] Terry Pratchett/Discworld/The Colour of Magic.epub
+Andy Weir/Project Hail Mary.m4b
+    => [audiobook] Andy Weir/Project Hail Mary/Project Hail Mary.m4b
+Andy Weir - Project Hail Mary (2021) [B08G9PRS1K].m4b
+    => [audiobook] Andy Weir/Project Hail Mary/Andy Weir - Project Hail Mary (2021) [B08G9PRS1K].m4b
+andy weir - the martian.epub
+    => [ebook] Andy Weir/The Martian.epub
+Some Album/01 - Track.mp3
+    => IGNORED (audio file (use kind = "audiobook" for multi-file audiobooks))
+
 ## Ignored
 Inception.2010.1080p.BluRay.x264-GRP/sample.mkv
     => IGNORED (sample clip)

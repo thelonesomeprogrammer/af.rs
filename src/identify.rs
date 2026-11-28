@@ -4,9 +4,10 @@ use std::path::Path;
 
 use regex::Regex;
 
-use crate::classify::{FileClass, classify, is_sample};
+use crate::classify::{FileClass, classify, ext_lower, is_sample};
 use crate::config::Kind;
-use crate::parse::{common, movie, tv};
+use crate::meta::embedded::{self, BookMeta};
+use crate::parse::{book, common, movie, tv};
 use crate::template::Vars;
 
 pub const GENERIC_FORMAT: &str = "{original_name}";
@@ -15,6 +16,9 @@ pub const TV_DATE_FORMAT: &str =
     "{show}[ ({year})]/Season {season}/{show} - {air_date}[ - {episode_title}]";
 pub const TV_ABSOLUTE_FORMAT: &str = "{show}[ ({year})]/{show} - {absolute:02}[ - {episode_title}]";
 pub const MOVIE_FORMAT: &str = "{title}[ ({year})]/{title}[ ({year})][ - pt{part}]";
+pub const EBOOK_FORMAT: &str = "{author}/[{series}/]{title}";
+/// Ends with `/`: a folder; files keep their names inside it.
+pub const AUDIOBOOK_FORMAT: &str = "{author}/[{series}/][{series_index} - ]{title}/";
 
 /// Result of identifying one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,11 +92,82 @@ pub fn identify(kind: Kind, file: &Path, rel: &Path, pattern: Option<&Regex>) ->
             identify_video(kind, rel, vars)
         }
         (Kind::Tv | Kind::Movie, _) => Ident::Ignored("not a video file".into()),
+        (Kind::Ebook | Kind::Auto, FileClass::Ebook) => identify_book(Kind::Ebook, file, rel, vars),
+        (Kind::Ebook, _) => Ident::Ignored("not an ebook".into()),
+        (Kind::Audiobook, FileClass::Audio) => identify_book(Kind::Audiobook, file, rel, vars),
+        (Kind::Auto, FileClass::Audio)
+            if matches!(ext_lower(file).as_deref(), Some("m4b" | "aax" | "aaxc")) =>
+        {
+            identify_book(Kind::Audiobook, file, rel, vars)
+        }
+        (Kind::Auto, FileClass::Audio) => {
+            Ident::Ignored("audio file (use kind = \"audiobook\" for multi-file audiobooks)".into())
+        }
+        (Kind::Audiobook, _) => Ident::Ignored("not an audio file".into()),
         (Kind::Auto, FileClass::Subtitle) => {
             Ident::Ignored("subtitles are handled with their video".into())
         }
         (Kind::Auto, FileClass::Other) => Ident::Ignored("unknown file type".into()),
-        (k, _) => Ident::Ignored(format!("{k} support is not implemented yet")),
+        (Kind::Generic, _) => unreachable!("handled above"),
+    }
+}
+
+fn embedded_meta(kind: Kind, file: &Path) -> BookMeta {
+    let res = match (kind, ext_lower(file).as_deref()) {
+        (Kind::Ebook, Some("epub")) => embedded::epub(file),
+        (Kind::Audiobook, _) => embedded::audio(file),
+        _ => return BookMeta::default(),
+    };
+    res.unwrap_or_else(|e| {
+        tracing::debug!("no embedded metadata in {}: {e:#}", file.display());
+        BookMeta::default()
+    })
+}
+
+fn identify_book(kind: Kind, file: &Path, rel: &Path, mut vars: Vars) -> Ident {
+    let mut meta = embedded_meta(kind, file);
+    meta.fill_from(book::parse(rel, false));
+    if meta.title.is_none() {
+        return Ident::Ignored("no book title found".into());
+    }
+    meta.into_vars(&mut vars);
+    let default_format = if kind == Kind::Ebook {
+        EBOOK_FORMAT
+    } else {
+        AUDIOBOOK_FORMAT
+    };
+    Ident::Matched {
+        kind,
+        vars,
+        default_format,
+    }
+}
+
+/// Identify a multi-file audiobook folder from the tags of its first audio file and the folder
+/// names (`Author/Series/01 - Title`).
+pub fn identify_audiobook_dir(dir: &Path, rel_dir: &Path, first_audio: &Path) -> Ident {
+    let mut vars = Vars::new();
+    if let Some(n) = dir.file_name().and_then(|n| n.to_str()) {
+        vars.insert("original_name".into(), n.into());
+    }
+    let mut meta = embedded_meta(Kind::Audiobook, first_audio);
+    // Chapter files often carry the chapter as title and no album: prefer the folder then.
+    let from_dirs = book::parse(rel_dir, true);
+    if meta.title.is_none() || meta.author.is_none() {
+        let tags = std::mem::take(&mut meta);
+        meta = from_dirs;
+        meta.fill_from(tags);
+    } else {
+        meta.fill_from(from_dirs);
+    }
+    if meta.title.is_none() {
+        return Ident::Ignored("no book title found".into());
+    }
+    meta.into_vars(&mut vars);
+    Ident::Matched {
+        kind: Kind::Audiobook,
+        vars,
+        default_format: AUDIOBOOK_FORMAT,
     }
 }
 

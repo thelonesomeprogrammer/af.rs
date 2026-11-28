@@ -1,6 +1,8 @@
 //! Online metadata: an HTTP client with an on-disk JSON cache, plus the providers
 //! (TMDB for video, rreading-glasses for books).
 
+pub mod embedded;
+pub mod readinglasses;
 pub mod tmdb;
 
 use std::collections::HashMap;
@@ -137,6 +139,7 @@ impl Http {
 #[derive(Default)]
 pub struct Metadata {
     pub tmdb: Option<tmdb::Tmdb>,
+    pub books: Option<readinglasses::ReadingGlasses>,
 }
 
 impl Metadata {
@@ -151,7 +154,10 @@ impl Metadata {
             .tmdb_api_key
             .as_deref()
             .map(|key| tmdb::Tmdb::new(http.clone(), &m.tmdb_url, key, &m.language));
-        Self { tmdb }
+        let books = Some(m.books_url.trim())
+            .filter(|u| !u.is_empty())
+            .map(|u| readinglasses::ReadingGlasses::new(http.clone(), u));
+        Self { tmdb, books }
     }
 
     /// Improve `vars` with online metadata. Failures are logged and the offline values are kept.
@@ -159,6 +165,10 @@ impl Metadata {
         let result = match (kind, &self.tmdb) {
             (Kind::Tv, Some(t)) => t.enrich_tv(vars),
             (Kind::Movie, Some(t)) => t.enrich_movie(vars),
+            (Kind::Ebook | Kind::Audiobook, _) => match &self.books {
+                Some(b) => b.enrich(vars),
+                None => return,
+            },
             _ => return,
         };
         match result {

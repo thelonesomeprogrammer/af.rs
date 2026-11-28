@@ -141,6 +141,18 @@ Ocean's.Eleven.2001.1080p.mkv
 Star.Trek.II.The.Wrath.of.Khan.1982.Directors.Edition.1080p.mkv
 The.Shawshank.Redemption.1994.REMASTERED.2160p.mkv
 
+## Books and audiobooks (file names only; embedded metadata is tested in tests/books.rs)
+Brandon Sanderson - The Way of Kings.epub
+Brandon Sanderson - Stormlight Archive 02 - Words of Radiance.epub
+Words of Radiance (The Stormlight Archive #2) - Brandon Sanderson.azw3
+Frank Herbert - Dune (Dune Chronicles, Book 1) (retail).mobi
+The Hobbit by J.R.R. Tolkien.pdf
+Terry Pratchett/Discworld/01 - The Colour of Magic.epub
+Andy Weir/Project Hail Mary.m4b
+Andy Weir - Project Hail Mary (2021) [B08G9PRS1K].m4b
+andy weir - the martian.epub
+Some Album/01 - Track.mp3
+
 ## Ignored
 Inception.2010.1080p.BluRay.x264-GRP/sample.mkv
 Inception.2010.1080p.BluRay.x264-GRP/Sample/inception-sample.mkv

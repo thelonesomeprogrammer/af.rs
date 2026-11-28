@@ -180,8 +180,13 @@ pub fn clean_title(s: &str) -> String {
     });
     let s = s.trim_end_matches(|c: char| c == ')' && !s.contains('('));
     let s = s.trim();
-    // Single-case names ("BREAKING BAD", "the office") are title-cased. Protected acronyms
-    // (marked with \u{1}) are ignored for that check and keep their upper case.
+    fix_case(s)
+}
+
+/// Title-case names written in a single case ("BREAKING BAD", "the office"). Acronym dots
+/// protected with `\u{1}` (from [`clean_title`]) are ignored for the check, keep their upper
+/// case, and are turned back into dots.
+pub fn fix_case(s: &str) -> String {
     let plain: String = s
         .split(' ')
         .filter(|w| !w.contains('\u{1}'))
