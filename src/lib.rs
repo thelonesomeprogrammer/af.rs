@@ -13,3 +13,4 @@ pub mod meta;
 pub mod parse;
 pub mod pipeline;
 pub mod template;
+pub mod watcher;

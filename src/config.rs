@@ -28,6 +28,9 @@ pub struct General {
     pub settle_secs: u64,
     /// Periodic rescan of all inputs (fallback for NFS/SMB where inotify does not fire). 0 = off.
     pub scan_interval_secs: u64,
+    /// Use inotify to notice new files immediately. Turn off for network shares where it
+    /// does not work, and rely on `scan_interval_secs`.
+    pub inotify: bool,
     /// Default action for every watch.
     pub action: Action,
     /// Default conflict policy for every watch.
@@ -45,6 +48,7 @@ impl Default for General {
         Self {
             settle_secs: 30,
             scan_interval_secs: 300,
+            inotify: true,
             action: Action::Hardlink,
             conflict: Conflict::Skip,
             fallback_copy: true,
@@ -246,6 +250,9 @@ impl Config {
         }
         if let Some(v) = get("AF_SCAN_INTERVAL_SECS") {
             self.general.scan_interval_secs = num("AF_SCAN_INTERVAL_SECS", v)?;
+        }
+        if let Some(v) = get("AF_INOTIFY") {
+            self.general.inotify = boolean("AF_INOTIFY", v)?;
         }
         if let Some(v) = get("AF_ACTION") {
             self.general.action = v.parse().context("AF_ACTION")?;

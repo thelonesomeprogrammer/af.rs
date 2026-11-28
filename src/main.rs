@@ -167,8 +167,15 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Watch => {
-            let _cfg = load_config(&cli)?;
-            anyhow::bail!("watch mode is not implemented yet; use `afrs run`")
+            let cfg = load_config(&cli)?;
+            if !cfg.general.inotify && cfg.general.scan_interval_secs == 0 {
+                anyhow::bail!(
+                    "inotify is off and scan_interval_secs is 0: nothing would ever be processed"
+                );
+            }
+            let stop = afrs::watcher::stop_flag()?;
+            let engine = Engine::new(cfg, None)?;
+            afrs::watcher::Daemon::new(engine, stop)?.run()
         }
     }
 }

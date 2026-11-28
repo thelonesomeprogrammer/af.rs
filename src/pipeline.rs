@@ -470,7 +470,8 @@ fn is_hidden(p: &Path) -> bool {
         .is_some_and(|n| n.starts_with('.'))
 }
 
-fn is_partial(p: &Path) -> bool {
+/// Is `p` an incomplete download (`.part`, `.!qB`, ...)?
+pub fn is_partial(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| PARTIAL_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
