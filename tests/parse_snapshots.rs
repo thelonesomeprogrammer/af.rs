@@ -27,7 +27,7 @@ fn fixture_names() {
         let file = Path::new("/in").join(rel);
         let ident = identify(Kind::Auto, &file, rel, None);
         let shown = match (&ident, destination(&ident, None, &file)) {
-            (Ident::Ignored(why), _) => format!("IGNORED ({why})"),
+            (Ident::Ignored(why) | Ident::Unidentified(why), _) => format!("IGNORED ({why})"),
             (Ident::Matched { kind, .. }, Some(Ok(p))) => format!("[{kind}] {}", p.display()),
             (_, Some(Err(e))) => format!("ERROR {e}"),
             (_, None) => unreachable!(),

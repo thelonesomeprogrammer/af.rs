@@ -29,14 +29,16 @@ fn print_report(report: &Report) {
                 println!("skipped   {src} -> {} ({reason})", dst.display());
             }
             EventResult::Ignored(why) => tracing::debug!("ignored {src}: {why}"),
+            EventResult::Held(why) => println!("held      {src} ({why})"),
             EventResult::Error(e) => println!("error     {src}: {e}"),
         }
     }
     eprintln!(
-        "{} done, {} planned, {} skipped, {} ignored, {} failed",
+        "{} done, {} planned, {} skipped, {} held for review, {} ignored, {} failed",
         report.done(),
         report.planned(),
         report.skipped(),
+        report.held(),
         report.ignored(),
         report.errors()
     );
@@ -131,6 +133,22 @@ fn run(cli: Cli) -> Result<()> {
                 "enabled"
             };
             println!("  metadata: tmdb {tmdb}, books {books}");
+            let web = match (&cfg.web.listen, &cfg.web.password) {
+                (Some(l), Some(_)) => format!("http://{l} (password protected)"),
+                (Some(l), None) => format!("http://{l} (no password)"),
+                (None, _) => "disabled".into(),
+            };
+            println!(
+                "  web UI: {web}; uncertain files: {}",
+                cfg.general.uncertain(&cfg.web)
+            );
+            if cfg.general.uncertain(&cfg.web) == afrs::config::Uncertain::Hold
+                && cfg.web.listen.is_none()
+            {
+                println!(
+                    "  warning: uncertain files are held but the web UI is off; they only show up in the log"
+                );
+            }
             Ok(())
         }
         Command::Run { paths, action } => {
@@ -174,7 +192,17 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
             let stop = afrs::watcher::stop_flag()?;
-            let engine = Engine::new(cfg, None)?;
+            let web = cfg.web.clone();
+            let engine = std::sync::Arc::new(std::sync::Mutex::new(Engine::new(cfg, None)?));
+            if let Some(listen) = &web.listen {
+                let (addr, _) = afrs::web::spawn(listen, web.password.clone(), engine.clone())?;
+                let auth = if web.password.is_some() {
+                    ""
+                } else {
+                    " (no password set)"
+                };
+                tracing::info!("review UI on http://{addr}{auth}");
+            }
             afrs::watcher::Daemon::new(engine, stop)?.run()
         }
     }

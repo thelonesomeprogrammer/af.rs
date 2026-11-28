@@ -9,12 +9,13 @@ use regex::Regex;
 
 use crate::action::{Executor, Outcome, SkipReason};
 use crate::classify::{FileClass, classify, ext_lower};
-use crate::config::{Action, Config, Kind, Watch};
+use crate::config::{Action, Config, Kind, Uncertain, Watch};
 use crate::extras;
 use crate::identify::{self, Ident};
 use crate::journal::{self, Journal};
-use crate::meta::Metadata;
-use crate::template::Template;
+use crate::meta::{Lookup, Metadata};
+use crate::review::{HeldFile, HoldReason, ReviewItem, ReviewQueue};
+use crate::template::{Template, Vars};
 
 /// Extensions written by download clients while a file is incomplete.
 const PARTIAL_EXTS: &[&str] = &[
@@ -41,6 +42,8 @@ pub struct Event {
 pub enum EventResult {
     Outcome(Outcome),
     Ignored(String),
+    /// Waiting for review in the web UI.
+    Held(String),
     Error(String),
 }
 
@@ -66,6 +69,9 @@ impl Report {
     pub fn ignored(&self) -> usize {
         self.count(|r| matches!(r, EventResult::Ignored(_)))
     }
+    pub fn held(&self) -> usize {
+        self.count(|r| matches!(r, EventResult::Held(_)))
+    }
     pub fn errors(&self) -> usize {
         self.count(|r| matches!(r, EventResult::Error(_)))
     }
@@ -84,6 +90,7 @@ pub struct Engine {
     watches: Vec<WatchRt>,
     exec: Executor,
     pub journal: Journal,
+    pub review: ReviewQueue,
     meta: Metadata,
     action_override: Option<Action>,
 }
@@ -92,14 +99,25 @@ impl Engine {
     /// Build an engine from a validated config. `action_override` (`afrs run --action`)
     /// replaces every watch's action; `Some(Action::Test)` opens the journal read-only.
     pub fn new(cfg: Config, action_override: Option<Action>) -> Result<Self> {
-        let journal = Journal::open(&cfg.general.journal, action_override != Some(Action::Test))?;
-        Self::with_journal(cfg, action_override, journal)
+        let writable = action_override != Some(Action::Test);
+        let journal = Journal::open(&cfg.general.journal, writable)?;
+        let review = ReviewQueue::open(&cfg.general.review_file, writable)?;
+        Self::with_parts(cfg, action_override, journal, review)
     }
 
     pub fn with_journal(
         cfg: Config,
         action_override: Option<Action>,
         journal: Journal,
+    ) -> Result<Self> {
+        Self::with_parts(cfg, action_override, journal, ReviewQueue::in_memory())
+    }
+
+    pub fn with_parts(
+        cfg: Config,
+        action_override: Option<Action>,
+        journal: Journal,
+        review: ReviewQueue,
     ) -> Result<Self> {
         let mut watches = Vec::new();
         for w in &cfg.watch {
@@ -118,6 +136,7 @@ impl Engine {
             watches,
             exec,
             journal,
+            review,
             meta,
             action_override,
         })
@@ -212,6 +231,68 @@ impl Engine {
         // Symlinks and special files are ignored on purpose (no loops, no devices).
     }
 
+    /// Hold uncertain units for review instead of guessing?
+    fn holds(&self) -> bool {
+        self.cfg.general.uncertain(&self.cfg.web) == Uncertain::Hold
+    }
+
+    /// The watch's naming format, or the default one for `kind`.
+    fn format_for(&self, widx: usize, kind: Kind, vars: &Vars) -> Template {
+        self.watches[widx].format.clone().unwrap_or_else(|| {
+            Template::parse(identify::default_format(kind, vars)).expect("valid default")
+        })
+    }
+
+    /// Put a unit into the review queue.
+    #[allow(clippy::too_many_arguments)]
+    fn hold(
+        &mut self,
+        widx: usize,
+        unit: &Path,
+        files: Vec<HeldFile>,
+        book_dir: bool,
+        kind: Kind,
+        vars: Vars,
+        reason: HoldReason,
+        proposed: Option<PathBuf>,
+    ) -> Result<EventResult> {
+        tracing::warn!("{}: held for review: {reason}", unit.display());
+        let msg = reason.to_string();
+        self.review.add(ReviewItem {
+            id: 0,
+            ts: 0,
+            watch_input: self.watches[widx].input.clone(),
+            unit: unit.to_path_buf(),
+            files,
+            book_dir,
+            kind,
+            vars,
+            reason,
+            proposed,
+        })?;
+        Ok(EventResult::Held(msg))
+    }
+
+    /// Check the review queue for a source. `Some` = do not process it now.
+    fn review_gate(&mut self, file: &Path, fp: (u64, u64)) -> Result<Option<EventResult>> {
+        if self.review.is_dismissed(file, fp) {
+            return Ok(Some(EventResult::Ignored(
+                "dismissed in the review UI".into(),
+            )));
+        }
+        self.review.forget_stale(file, fp)?;
+        match self.review.held(file, fp) {
+            // A failed lookup may work now: try again.
+            Some(item) if item.reason.retryable() => {
+                let id = item.id;
+                self.review.remove(id)?;
+                Ok(None)
+            }
+            Some(item) => Ok(Some(EventResult::Held(item.reason.to_string()))),
+            None => Ok(None),
+        }
+    }
+
     /// Process a single file; events for sidecars that moved with it go to `extra_events`.
     pub fn process_file(
         &mut self,
@@ -230,32 +311,75 @@ impl Engine {
                 reason: SkipReason::AlreadyProcessed,
             }));
         }
+        if let Some(r) = self.review_gate(file, fp)? {
+            return Ok(r);
+        }
+        let hold = self.holds();
+        let held_file = || vec![HeldFile::new(file, fp)];
 
         let w = &self.watches[widx];
+        let watch_kind = w.cfg.kind;
         let rel = file.strip_prefix(&w.input).unwrap_or(file);
-        let ident = match identify::identify(w.cfg.kind, file, rel, w.pattern.as_ref()) {
+        let (kind, mut vars) = match identify::identify(watch_kind, file, rel, w.pattern.as_ref()) {
             Ident::Ignored(why) => return Ok(EventResult::Ignored(why)),
-            Ident::Matched {
-                kind,
-                mut vars,
-                default_format,
-            } => {
-                self.meta.enrich(kind, &mut vars);
-                Ident::Matched {
+            Ident::Unidentified(why) if hold => {
+                let kind = identify::fallback_kind(watch_kind, file);
+                let vars = identify::base_vars(file);
+                let reason = HoldReason::Unidentified(why);
+                return self.hold(widx, file, held_file(), false, kind, vars, reason, None);
+            }
+            Ident::Unidentified(why) => return Ok(EventResult::Ignored(why)),
+            Ident::Matched { kind, vars, .. } => (kind, vars),
+        };
+        let doubt = match self.meta.enrich(kind, &mut vars) {
+            Lookup::NoMatch => Some(HoldReason::NoMatch),
+            Lookup::Failed(e) => Some(HoldReason::LookupFailed(e)),
+            Lookup::Matched | Lookup::NoProvider => None,
+        };
+        let format = self.format_for(widx, kind, &vars);
+        let output = self.watches[widx].output.clone();
+        let dst = identify::render_dest(&format, &vars, file).map(|r| output.join(r));
+        if hold {
+            if let Some(reason) = doubt {
+                let proposed = dst.as_ref().ok().cloned();
+                return self.hold(widx, file, held_file(), false, kind, vars, reason, proposed);
+            }
+            if let Err(e) = &dst {
+                let reason = HoldReason::Render(e.to_string());
+                return self.hold(widx, file, held_file(), false, kind, vars, reason, None);
+            }
+        }
+        let dst = dst?;
+        match self.place_with_extras(widx, file, &dst, fp, kind, extra_events) {
+            Err(e) if hold => {
+                let reason = HoldReason::Action(format!("{e:#}"));
+                self.hold(
+                    widx,
+                    file,
+                    held_file(),
+                    false,
                     kind,
                     vars,
-                    default_format,
-                }
+                    reason,
+                    Some(dst),
+                )
             }
-        };
-        let kind = match &ident {
-            Ident::Matched { kind, .. } => *kind,
-            Ident::Ignored(_) => unreachable!(),
-        };
-        let rel = identify::destination(&ident, w.format.as_ref(), file).expect("matched")?;
-        let dst = w.output.join(rel);
+            r => r,
+        }
+    }
+
+    /// Place a main file and let its sidecars follow it (one batch).
+    fn place_with_extras(
+        &mut self,
+        widx: usize,
+        file: &Path,
+        dst: &Path,
+        fp: (u64, u64),
+        kind: Kind,
+        extra_events: &mut Vec<Event>,
+    ) -> Result<EventResult> {
         let mut batch = None;
-        let main = self.place(widx, file, &dst, fp, &mut batch)?;
+        let main = self.place(widx, file, dst, fp, &mut batch)?;
 
         // Sidecars follow the main file to wherever it actually went.
         let placed = match &main {
@@ -313,6 +437,15 @@ impl Engine {
     /// A multi-file audiobook: every file in the folder (including disc subfolders, covers and
     /// cue sheets) moves as one unit into the book's library folder, keeping its relative path.
     fn process_audiobook_dir(&mut self, widx: usize, dir: &Path, report: &mut Report) {
+        if let Err(e) = self.try_audiobook_dir(widx, dir, report) {
+            report.events.push(Event {
+                src: dir.into(),
+                result: EventResult::Error(format!("{e:#}")),
+            });
+        }
+    }
+
+    fn try_audiobook_dir(&mut self, widx: usize, dir: &Path, report: &mut Report) -> Result<()> {
         let mut files = Vec::new();
         collect_files(dir, &mut files);
         files.sort();
@@ -343,7 +476,17 @@ impl Engine {
             }
         }
         if pending.is_empty() {
-            return;
+            return Ok(());
+        }
+        // The folder is one unit: if any of its files is held or dismissed, all of it is.
+        for (f, fp) in &pending {
+            if let Some(r) = self.review_gate(f, *fp)? {
+                report.events.push(Event {
+                    src: dir.into(),
+                    result: r,
+                });
+                return Ok(());
+            }
         }
         let Some(first_audio) = pending
             .iter()
@@ -351,54 +494,333 @@ impl Engine {
             .find(|f| classify(f) == FileClass::Audio)
             .cloned()
         else {
-            return;
+            return Ok(());
         };
 
+        let hold = self.holds();
+        let held: Vec<HeldFile> = pending
+            .iter()
+            .map(|(f, fp)| HeldFile::new(f, *fp))
+            .collect();
         let w = &self.watches[widx];
         let rel_dir = dir.strip_prefix(&w.input).unwrap_or(dir);
-        let (vars, default_format) =
-            match identify::identify_audiobook_dir(dir, rel_dir, &first_audio) {
-                Ident::Matched {
-                    mut vars,
-                    default_format,
-                    ..
-                } => {
-                    self.meta.enrich(Kind::Audiobook, &mut vars);
-                    (vars, default_format)
-                }
-                Ident::Ignored(why) => {
-                    report.events.push(Event {
-                        src: dir.into(),
-                        result: EventResult::Ignored(why),
-                    });
-                    return;
-                }
-            };
-        let target = match &w.format {
-            Some(t) => t.render_path(&vars, None),
-            None => Template::parse(default_format)
-                .expect("valid default")
-                .render_path(&vars, None),
+        let mut held_event = |r: EventResult| {
+            report.events.push(Event {
+                src: dir.into(),
+                result: r,
+            })
         };
-        let target = match target {
-            Ok(t) => w.output.join(t),
-            Err(e) => {
-                report.events.push(Event {
-                    src: dir.into(),
-                    result: EventResult::Error(e.to_string()),
-                });
-                return;
+        let mut vars = match identify::identify_audiobook_dir(dir, rel_dir, &first_audio) {
+            Ident::Matched { vars, .. } => vars,
+            Ident::Unidentified(why) if hold => {
+                let mut vars = Vars::new();
+                if let Some(n) = dir.file_name().and_then(|n| n.to_str()) {
+                    vars.insert("original_name".into(), n.into());
+                }
+                let reason = HoldReason::Unidentified(why);
+                let r = self.hold(widx, dir, held, true, Kind::Audiobook, vars, reason, None)?;
+                held_event(r);
+                return Ok(());
+            }
+            Ident::Ignored(why) | Ident::Unidentified(why) => {
+                held_event(EventResult::Ignored(why));
+                return Ok(());
             }
         };
-        let mut batch = None;
-        for (f, fp) in pending {
-            let dst = target.join(f.strip_prefix(dir).unwrap_or(&f));
-            let result = self
-                .place(widx, &f, &dst, fp, &mut batch)
-                .unwrap_or_else(|e| EventResult::Error(format!("{e:#}")));
-            report.events.push(Event { src: f, result });
+        let doubt = match self.meta.enrich(Kind::Audiobook, &mut vars) {
+            Lookup::NoMatch => Some(HoldReason::NoMatch),
+            Lookup::Failed(e) => Some(HoldReason::LookupFailed(e)),
+            Lookup::Matched | Lookup::NoProvider => None,
+        };
+        let format = self.format_for(widx, Kind::Audiobook, &vars);
+        let output = self.watches[widx].output.clone();
+        let target = format.render_path(&vars, None).map(|t| output.join(t));
+        if hold {
+            let reason = match (&target, doubt) {
+                (_, Some(r)) => Some(r),
+                (Err(e), None) => Some(HoldReason::Render(e.to_string())),
+                (Ok(_), None) => None,
+            };
+            if let Some(reason) = reason {
+                let proposed = target.as_ref().ok().cloned();
+                let r = self.hold(
+                    widx,
+                    dir,
+                    held,
+                    true,
+                    Kind::Audiobook,
+                    vars,
+                    reason,
+                    proposed,
+                )?;
+                held_event(r);
+                return Ok(());
+            }
         }
+        let target = target?;
+        let events = self.place_book_dir(widx, dir, &pending, &target);
+        report.events.extend(events);
+        Ok(())
     }
+
+    /// Place every file of an audiobook folder under `target`, keeping relative paths.
+    fn place_book_dir(
+        &mut self,
+        widx: usize,
+        dir: &Path,
+        files: &[(PathBuf, (u64, u64))],
+        target: &Path,
+    ) -> Vec<Event> {
+        let mut batch = None;
+        let mut events = Vec::new();
+        for (f, fp) in files {
+            let dst = target.join(f.strip_prefix(dir).unwrap_or(f));
+            let result = self
+                .place(widx, f, &dst, *fp, &mut batch)
+                .unwrap_or_else(|e| EventResult::Error(format!("{e:#}")));
+            events.push(Event {
+                src: f.clone(),
+                result,
+            });
+        }
+        events
+    }
+
+    // ----- Review: the web UI's fixes -----
+
+    fn item_watch(&self, item: &ReviewItem) -> Result<usize> {
+        self.watches
+            .iter()
+            .position(|w| w.input == item.watch_input)
+            .or_else(|| self.watch_for(&item.unit))
+            .with_context(|| {
+                format!(
+                    "watch folder {} is no longer configured",
+                    item.watch_input.display()
+                )
+            })
+    }
+
+    /// Work out where a held item would go with the user's corrections. Touches nothing.
+    pub fn preview(&self, id: u64, fix: &Fix) -> Result<Plan> {
+        let item = self.review.get(id).context("no such review item")?;
+        let widx = self.item_watch(item)?;
+        let output = &self.watches[widx].output;
+
+        let mut vars = if item.book_dir {
+            Vars::new()
+        } else {
+            identify::base_vars(&item.unit)
+        };
+        for (k, v) in &fix.vars {
+            let (k, v) = (k.trim(), v.trim());
+            if !k.is_empty() && !v.is_empty() {
+                vars.insert(k.to_string(), v.to_string());
+            }
+        }
+        let lookup = if fix.lookup {
+            Some(self.meta.enrich(fix.kind, &mut vars))
+        } else {
+            None
+        };
+
+        let format = match fix
+            .format
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+        {
+            Some(f) => Some(Template::parse(f).context("invalid format")?),
+            None => None,
+        };
+        let dest = match fix.dest.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            Some(d) => Some(safe_relative(d)?),
+            None => None,
+        };
+        let format = || {
+            format
+                .clone()
+                .or_else(|| self.watches[widx].format.clone())
+                .unwrap_or_else(|| {
+                    Template::parse(identify::default_format(fix.kind, &vars))
+                        .expect("valid default")
+                })
+        };
+
+        let mut moves = Vec::new();
+        if item.book_dir {
+            let target = match &dest {
+                Some(d) => output.join(d),
+                None => output.join(format().render_path(&vars, None)?),
+            };
+            for f in &item.files {
+                let rel = f.path.strip_prefix(&item.unit).unwrap_or(&f.path);
+                moves.push((f.path.clone(), target.join(rel)));
+            }
+        } else {
+            let file = &item.unit;
+            let dst = match (
+                &dest,
+                fix.dest.as_deref().is_some_and(|d| d.trim().ends_with('/')),
+            ) {
+                (Some(d), true) => output.join(d).join(file.file_name().unwrap_or_default()),
+                (Some(d), false) => {
+                    let mut p = output.join(d);
+                    if let Some(ext) = file.extension()
+                        && p.extension() != Some(ext)
+                    {
+                        let mut name = p.file_name().unwrap_or_default().to_os_string();
+                        name.push(".");
+                        name.push(ext);
+                        p.set_file_name(name);
+                    }
+                    p
+                }
+                (None, _) => output.join(identify::render_dest(&format(), &vars, file)?),
+            };
+            for (src, target) in extras::find(file, fix.kind) {
+                moves.push((src, target.path(&dst)));
+            }
+            moves.insert(0, (file.clone(), dst));
+        }
+        Ok(Plan {
+            moves,
+            vars,
+            lookup,
+        })
+    }
+
+    /// Place a held item with the user's corrections. The item leaves the queue once its
+    /// main file (or every file of an audiobook folder) has been placed.
+    pub fn apply(&mut self, id: u64, fix: &Fix) -> Result<Vec<Event>> {
+        let plan = self.preview(id, fix)?;
+        let item = self.review.get(id).context("no such review item")?.clone();
+        let widx = self.item_watch(&item)?;
+        for f in &item.files {
+            if journal::fingerprint(&f.path) != Some((f.size, f.mtime_ns)) {
+                bail!(
+                    "{} changed or disappeared since it was held; use retry",
+                    f.path.display()
+                );
+            }
+        }
+        let events = if item.book_dir {
+            let files: Vec<_> = item
+                .files
+                .iter()
+                .map(|f| (f.path.clone(), (f.size, f.mtime_ns)))
+                .collect();
+            let mut events = Vec::new();
+            let mut batch = None;
+            for ((src, fp), (_, dst)) in files.iter().zip(&plan.moves) {
+                let result = self
+                    .place(widx, src, dst, *fp, &mut batch)
+                    .unwrap_or_else(|e| EventResult::Error(format!("{e:#}")));
+                events.push(Event {
+                    src: src.clone(),
+                    result,
+                });
+            }
+            events
+        } else {
+            let f = &item.files[0];
+            let mut extra = Vec::new();
+            let main = self.place_with_extras(
+                widx,
+                &f.path,
+                &plan.moves[0].1,
+                (f.size, f.mtime_ns),
+                fix.kind,
+                &mut extra,
+            )?;
+            let mut events = vec![Event {
+                src: f.path.clone(),
+                result: main,
+            }];
+            events.extend(extra);
+            events
+        };
+        let main_done = |e: &Event| {
+            matches!(
+                e.result,
+                EventResult::Outcome(Outcome::Done { .. })
+                    | EventResult::Outcome(Outcome::Skipped {
+                        reason: SkipReason::AlreadyProcessed,
+                        ..
+                    })
+            )
+        };
+        let done = if item.book_dir {
+            events.iter().all(main_done)
+        } else {
+            main_done(&events[0])
+        };
+        if done {
+            self.review.remove(id)?;
+        }
+        Ok(events)
+    }
+
+    /// Forget a held item and run automatic identification on it again.
+    pub fn retry(&mut self, id: u64) -> Result<Report> {
+        let item = self.review.remove(id)?.context("no such review item")?;
+        if fs::symlink_metadata(&item.unit).is_err() {
+            return Ok(Report::default());
+        }
+        self.run_paths(std::slice::from_ref(&item.unit))
+    }
+
+    /// Leave a held item's files alone for good (until they change).
+    pub fn dismiss(&mut self, id: u64) -> Result<()> {
+        self.review.dismiss(id)?.context("no such review item")?;
+        Ok(())
+    }
+
+    /// Output folder of the watch a review item belongs to.
+    pub fn item_output(&self, item: &ReviewItem) -> Option<&Path> {
+        self.item_watch(item)
+            .ok()
+            .map(|i| self.watches[i].output.as_path())
+    }
+}
+
+/// The user's corrections for a held item.
+#[derive(Debug, Clone, Default)]
+pub struct Fix {
+    pub kind: Kind,
+    /// Variables; empty keys or values are dropped.
+    pub vars: Vec<(String, String)>,
+    /// Naming format for this item only (default: the watch's).
+    pub format: Option<String>,
+    /// Destination relative to the watch output; overrides the format. A trailing `/` keeps
+    /// the file name.
+    pub dest: Option<String>,
+    /// Look up online metadata with the corrected variables.
+    pub lookup: bool,
+}
+
+/// What [`Engine::preview`] worked out.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    /// `(source, destination)`, main file first.
+    pub moves: Vec<(PathBuf, PathBuf)>,
+    /// The final variables.
+    pub vars: Vars,
+    /// Result of the metadata lookup, if one was asked for.
+    pub lookup: Option<Lookup>,
+}
+
+/// A user-supplied path relative to a library root: no root, no `..`.
+fn safe_relative(s: &str) -> Result<PathBuf> {
+    use std::path::Component;
+    let p = Path::new(s);
+    if !p
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        bail!("destination must be relative to the library folder, without `..`");
+    }
+    Ok(p.components().collect())
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {

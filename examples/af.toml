@@ -9,6 +9,15 @@ conflict = "skip"         # skip | overwrite | rename_suffix | replace_if_larger
 fallback_copy = true      # copy when hardlinking across filesystems is impossible
 journal = "/config/journal.jsonl"
 cache_dir = "/config/cache"
+# uncertain = "hold"      # hold | place: what to do when a file cannot be identified with
+#                         # confidence. Default: hold if the web UI is on, otherwise place
+#                         # it under the name parsed from the file.
+review_file = "/config/review.json"
+
+[web]
+# The review UI: lists held files and lets you fix them. Off unless `listen` is set.
+# listen = "0.0.0.0:8080"
+# password = ""           # HTTP basic auth (any user name); unset = no authentication
 
 [metadata]
 # tmdb_api_key = ""       # TMDB v3 key or v4 read token; empty = names from file names only

@@ -29,8 +29,10 @@ pub enum Ident {
         vars: Vars,
         default_format: &'static str,
     },
-    /// Leave the file alone, for the given reason.
+    /// Leave the file alone, for the given reason: it is not something this watch handles.
     Ignored(String),
+    /// The file is something this watch handles, but its name could not be understood.
+    Unidentified(String),
 }
 
 /// Base variables every kind gets: `original_name` (file stem), `ext` and `parent`.
@@ -128,7 +130,7 @@ fn identify_book(kind: Kind, file: &Path, rel: &Path, mut vars: Vars) -> Ident {
     let mut meta = embedded_meta(kind, file);
     meta.fill_from(book::parse(rel, false));
     if meta.title.is_none() {
-        return Ident::Ignored("no book title found".into());
+        return Ident::Unidentified("no book title found".into());
     }
     meta.into_vars(&mut vars);
     let default_format = if kind == Kind::Ebook {
@@ -161,7 +163,7 @@ pub fn identify_audiobook_dir(dir: &Path, rel_dir: &Path, first_audio: &Path) ->
         meta.fill_from(from_dirs);
     }
     if meta.title.is_none() {
-        return Ident::Ignored("no book title found".into());
+        return Ident::Unidentified("no book title found".into());
     }
     meta.into_vars(&mut vars);
     Ident::Matched {
@@ -193,7 +195,7 @@ fn identify_video(kind: Kind, rel: &Path, mut vars: Vars) -> Ident {
         };
     }
     if kind == Kind::Tv {
-        return Ident::Ignored("no season/episode found in the name".into());
+        return Ident::Unidentified("no season/episode found in the name".into());
     }
     match movie::parse(rel) {
         Some(info) => {
@@ -204,7 +206,7 @@ fn identify_video(kind: Kind, rel: &Path, mut vars: Vars) -> Ident {
                 default_format: MOVIE_FORMAT,
             }
         }
-        None => Ident::Ignored("no movie title found in the name".into()),
+        None => Ident::Unidentified("no movie title found in the name".into()),
     }
 }
 
@@ -234,10 +236,51 @@ pub fn destination(
             Err(e) => return Some(Err(e)),
         },
     };
-    Some(if t.is_dir_format() {
-        t.render_path(vars, None)
+    Some(render_dest(t, vars, file))
+}
+
+/// Render `format` for `file` (relative to the library root). A folder format keeps the file
+/// name; otherwise the file's extension is appended.
+pub fn render_dest(
+    format: &crate::template::Template,
+    vars: &Vars,
+    file: &Path,
+) -> Result<std::path::PathBuf, crate::template::TemplateError> {
+    if format.is_dir_format() {
+        format
+            .render_path(vars, None)
             .map(|p| p.join(file.file_name().unwrap_or_default()))
     } else {
-        t.render_path(vars, vars.get("ext").map(String::as_str))
-    })
+        format.render_path(vars, vars.get("ext").map(String::as_str))
+    }
+}
+
+/// The default naming format for `kind`, given the variables (TV picks the episode, date or
+/// absolute numbering format).
+pub fn default_format(kind: Kind, vars: &Vars) -> &'static str {
+    match kind {
+        Kind::Tv if vars.contains_key("air_date") => TV_DATE_FORMAT,
+        Kind::Tv if !vars.contains_key("season") && vars.contains_key("absolute") => {
+            TV_ABSOLUTE_FORMAT
+        }
+        Kind::Tv => TV_FORMAT,
+        Kind::Movie => MOVIE_FORMAT,
+        Kind::Ebook => EBOOK_FORMAT,
+        Kind::Audiobook => AUDIOBOOK_FORMAT,
+        Kind::Auto | Kind::Generic => GENERIC_FORMAT,
+    }
+}
+
+/// A concrete kind for a file the watch could not identify: the watch's own kind, or for
+/// `auto`, a guess from the file type.
+pub fn fallback_kind(watch_kind: Kind, file: &Path) -> Kind {
+    if watch_kind != Kind::Auto {
+        return watch_kind;
+    }
+    match classify(file) {
+        FileClass::Video => Kind::Movie,
+        FileClass::Ebook => Kind::Ebook,
+        FileClass::Audio => Kind::Audiobook,
+        _ => Kind::Generic,
+    }
 }

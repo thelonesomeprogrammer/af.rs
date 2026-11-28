@@ -9,7 +9,7 @@
 - **Generic files:** you write a regex and a naming template.
 - **Subtitles and extras:** `.srt` files (with their `.en`/`.forced` tags), release `Subs/` folders, `.nfo` files and posters follow their main file.
 - **Safe:** nothing is touched until a download has settled. Writes are atomic (temp file plus rename). A journal remembers every operation, so files are never processed twice and `afrs undo` reverts whole batches.
-- **Tiny:** one static binary of about 9 MB in a `scratch` image. It uses about 2–3 MB of RAM while idle, with no database and no web UI.
+- **Tiny:** one static binary of about 9 MB in a `scratch` image. It uses about 2–3 MB of RAM while idle, with no database. An optional [review UI](#review-ui) is there for the rare file it cannot identify by itself.
 
 ## Quick start
 
@@ -79,6 +79,8 @@ kind = "tv"                # auto | tv | movie | ebook | audiobook | generic
 | `AF_JOURNAL`, `AF_CACHE_DIR` | `general.*` |
 | `AF_TMDB_API_KEY`, `AF_TMDB_URL`, `AF_LANGUAGE`, `AF_BOOKS_URL`, `AF_CACHE_TTL_HOURS` | `metadata.*` |
 | `AF_INPUT` + `AF_OUTPUT` (+ `AF_KIND`, `AF_MATCH`, `AF_FORMAT`) | adds one watch folder |
+| `AF_UNCERTAIN`, `AF_REVIEW_FILE` | `general.uncertain`, `general.review_file` |
+| `AF_WEB_LISTEN`, `AF_WEB_PASSWORD` | `web.listen`, `web.password` |
 | `AF_LOG` | log filter, e.g. `afrs=debug` |
 
 ### Kinds
@@ -137,6 +139,36 @@ Example: a Plex-style movie folder with the TMDB id: `{title} ({year}) \{tmdb-{t
 - **TMDB** (movies and TV) is used only when `tmdb_api_key` is set. Get a free key at [themoviedb.org](https://www.themoviedb.org/settings/api).
 - **rreading-glasses** (books) is the public `https://api.bookinfo.pro` by default. Lookups go by ISBN, then ASIN, then title and author. You can self-host it, or set `books_url = ""` for offline mode.
 - Responses are cached in `/config/cache` for `cache_ttl_hours`. A lookup that fails, is rate-limited or doesn't clearly match keeps the name parsed from the file. Nothing is ever renamed after a guess.
+
+## Review UI
+
+Ideally you never open it. When `afrs` cannot identify a download with confidence, it does not guess: it holds the download for review. You fix it in a small web page, and `afrs` places it as usual, with its journal entry, sidecars and undo.
+
+```toml
+[web]
+listen = "0.0.0.0:8080"
+password = "change me"     # optional HTTP basic auth (any user name)
+```
+
+In Docker, set `AF_WEB_LISTEN: 0.0.0.0:8080` and publish the port. Without a password, anyone who can reach the port can rename your files, so put a password on it or keep it on a trusted network or behind your reverse proxy.
+
+A download is held when:
+
+- its name cannot be parsed (no season/episode for `kind = "tv"`, no movie or book title);
+- the metadata provider (TMDB, rreading-glasses) finds no clear match, or the lookup fails. A failed lookup is retried automatically at the next scan;
+- the naming format needs a variable that was not found;
+- the file action fails (for example, permission denied).
+
+Files that a watch does not handle (samples, unknown file types) are not held. Without a metadata provider configured, the parsed name is trusted as before.
+
+For each held item you can:
+
+- correct the kind and variables (`show`, `season`, `title`, ...), optionally look them up online again, preview the resulting path and **Apply**;
+- set an exact destination inside the library instead;
+- **Retry automatic** after a config change;
+- **Dismiss** it. A dismissed file is left alone until it changes.
+
+Held items are kept in `/config/review.json`. `general.uncertain` chooses the behaviour: `hold`, or `place` (use the parsed name, as without the UI). It defaults to `hold` when `web.listen` is set and `place` otherwise.
 
 ## CLI
 

@@ -31,5 +31,7 @@ COPY --from=build /afrs /afrs
 COPY --from=build --chown=1000:1000 /skel/ /
 USER 1000:1000
 VOLUME ["/config"]
+# Review web UI, when enabled with AF_WEB_LISTEN=0.0.0.0:8080.
+EXPOSE 8080
 ENTRYPOINT ["/afrs"]
 CMD ["watch"]

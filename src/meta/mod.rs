@@ -160,28 +160,44 @@ impl Metadata {
         Self { tmdb, books }
     }
 
-    /// Improve `vars` with online metadata. Failures are logged and the offline values are kept.
-    pub fn enrich(&self, kind: Kind, vars: &mut Vars) {
+    /// Improve `vars` with online metadata. On failure the offline values are kept.
+    pub fn enrich(&self, kind: Kind, vars: &mut Vars) -> Lookup {
         let result = match (kind, &self.tmdb) {
             (Kind::Tv, Some(t)) => t.enrich_tv(vars),
             (Kind::Movie, Some(t)) => t.enrich_movie(vars),
             (Kind::Ebook | Kind::Audiobook, _) => match &self.books {
                 Some(b) => b.enrich(vars),
-                None => return,
+                None => return Lookup::NoProvider,
             },
-            _ => return,
+            _ => return Lookup::NoProvider,
         };
         match result {
-            Ok(true) => {}
-            Ok(false) => tracing::info!(
-                "no {kind} metadata match for {:?}",
-                vars.get("show").or(vars.get("title"))
-            ),
+            Ok(true) => Lookup::Matched,
+            Ok(false) => {
+                tracing::info!(
+                    "no {kind} metadata match for {:?}",
+                    vars.get("show").or(vars.get("title"))
+                );
+                Lookup::NoMatch
+            }
             Err(e) => {
-                tracing::warn!("{kind} metadata lookup failed, using the file name only: {e:#}")
+                tracing::warn!("{kind} metadata lookup failed: {e:#}");
+                Lookup::Failed(format!("{e:#}"))
             }
         }
     }
+}
+
+/// Outcome of [`Metadata::enrich`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    Matched,
+    /// The provider answered, but nothing matched clearly.
+    NoMatch,
+    /// The lookup failed (network, rate limit, bad response).
+    Failed(String),
+    /// No provider is configured for this kind.
+    NoProvider,
 }
 
 /// Lowercase alphanumerics only, with `&` read as `and`: for fuzzy title comparison.

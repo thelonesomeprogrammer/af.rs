@@ -21,6 +21,11 @@ services:
       # AF_ACTION: hardlink
       # AF_TMDB_API_KEY: "your TMDB key"   # optional: canonical titles and episode names
       AF_LOG: afrs=info
+      # Review UI for the rare file afrs cannot identify by itself (optional):
+      # AF_WEB_LISTEN: 0.0.0.0:8080
+      # AF_WEB_PASSWORD: "change me"
+    # ports:
+    #   - "8080:8080"
     volumes:
       - ./config:/config     # af.toml, journal.jsonl (undo history), cache/
       - /srv/data:/data      # downloads AND media on one filesystem
