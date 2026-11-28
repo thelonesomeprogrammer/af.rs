@@ -1,0 +1,38 @@
+[package]
+name = "afrs"
+version = "0.1.0"
+edition = "2024"
+description = "Automatic file rename service: rename, hardlink and sort media files. A headless, low-footprint FileBot alternative."
+license = "GPL-3.0-or-later"
+repository = "https://github.com/thelonesomeprogrammer/af.rs"
+readme = "README.md"
+keywords = ["rename", "media", "filebot", "hardlink", "organizer"]
+categories = ["command-line-utilities", "filesystem"]
+
+[lib]
+name = "afrs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "afrs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
