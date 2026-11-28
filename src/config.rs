@@ -65,6 +65,8 @@ pub struct Metadata {
     pub books_url: String,
     /// HTTP timeout for metadata lookups.
     pub timeout_secs: u64,
+    /// How long cached metadata responses stay valid.
+    pub cache_ttl_hours: u64,
 }
 
 impl Default for Metadata {
@@ -75,6 +77,7 @@ impl Default for Metadata {
             language: "en-US".into(),
             books_url: "https://api.bookinfo.pro".into(),
             timeout_secs: 15,
+            cache_ttl_hours: 168,
         }
     }
 }
@@ -264,6 +267,9 @@ impl Config {
         }
         if let Some(v) = get("AF_TMDB_URL") {
             self.metadata.tmdb_url = v;
+        }
+        if let Some(v) = get("AF_CACHE_TTL_HOURS") {
+            self.metadata.cache_ttl_hours = num("AF_CACHE_TTL_HOURS", v)?;
         }
         if let Some(v) = get("AF_LANGUAGE") {
             self.metadata.language = v;

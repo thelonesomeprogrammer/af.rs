@@ -8,6 +8,7 @@ pub mod classify;
 pub mod config;
 pub mod identify;
 pub mod journal;
+pub mod meta;
 pub mod parse;
 pub mod pipeline;
 pub mod template;

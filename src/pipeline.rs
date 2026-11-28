@@ -11,6 +11,7 @@ use crate::action::{Executor, Outcome, SkipReason};
 use crate::config::{Action, Config, Watch};
 use crate::identify::{self, Ident};
 use crate::journal::{self, Journal};
+use crate::meta::Metadata;
 use crate::template::Template;
 
 /// Extensions written by download clients while a file is incomplete.
@@ -81,6 +82,7 @@ pub struct Engine {
     watches: Vec<WatchRt>,
     exec: Executor,
     pub journal: Journal,
+    meta: Metadata,
     action_override: Option<Action>,
 }
 
@@ -108,11 +110,13 @@ impl Engine {
             });
         }
         let exec = Executor::new(cfg.general.fallback_copy);
+        let meta = Metadata::from_config(&cfg);
         Ok(Self {
             cfg,
             watches,
             exec,
             journal,
+            meta,
             action_override,
         })
     }
@@ -212,10 +216,21 @@ impl Engine {
 
         let w = &self.watches[widx];
         let rel = file.strip_prefix(&w.input).unwrap_or(file);
-        let ident = identify::identify(w.cfg.kind, file, rel, w.pattern.as_ref());
-        if let Ident::Ignored(why) = ident {
-            return Ok(EventResult::Ignored(why));
-        }
+        let ident = match identify::identify(w.cfg.kind, file, rel, w.pattern.as_ref()) {
+            Ident::Ignored(why) => return Ok(EventResult::Ignored(why)),
+            Ident::Matched {
+                kind,
+                mut vars,
+                default_format,
+            } => {
+                self.meta.enrich(kind, &mut vars);
+                Ident::Matched {
+                    kind,
+                    vars,
+                    default_format,
+                }
+            }
+        };
         let rel = identify::destination(&ident, w.format.as_ref(), file).expect("matched")?;
         let dst = w.output.join(rel);
         let action = self
