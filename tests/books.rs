@@ -449,3 +449,47 @@ async fn readinglasses_search_for_audiobook() {
         stderr(&o)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_embedded_metadata_is_placed_without_a_lookup_match() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let s = Sandbox::new();
+    s.write_config(
+        "action = \"copy\"\nuncertain = \"hold\"",
+        &format!(
+            "[metadata]\nbooks_url = \"{}\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"auto\"\n",
+            server.uri()
+        ),
+    );
+    // Tags name author and title: placed although the lookup fails.
+    write_epub(&s.input().join("kings.epub"), WAY_OF_KINGS_OPF);
+    let book = s.input().join("Dune Audiobook");
+    write_mp3(
+        &book.join("01.mp3"),
+        Some(("Dune", "Frank Herbert", "Scott Brick")),
+    );
+    write_mp3(
+        &book.join("02.mp3"),
+        Some(("Dune", "Frank Herbert", "Scott Brick")),
+    );
+    // Only the file name names this book: still held for review.
+    write_epub(&s.input().join("Ann Leckie - Ancillary Justice.epub"), "");
+
+    let o = s.afrs(&["run"]);
+    assert_ok(&o);
+    assert!(stderr(&o).contains("1 held for review"), "{}", stderr(&o));
+    assert_eq!(
+        s.library(),
+        [
+            "Brandon Sanderson/The Stormlight Archive/The Way of Kings.epub",
+            "Frank Herbert/Dune/01.mp3",
+            "Frank Herbert/Dune/02.mp3",
+        ],
+        "{}",
+        stderr(&o)
+    );
+}

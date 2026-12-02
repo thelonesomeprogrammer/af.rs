@@ -341,6 +341,18 @@ impl Engine {
             Lookup::Matched | Lookup::NoProvider => None,
         };
         let format = self.format_for(widx, kind, &vars);
+        // The file's own metadata fills the whole format: no need to ask the user.
+        let doubt = doubt.filter(|_| {
+            let complete = identify::tag_vars(kind, file)
+                .is_some_and(|t| identify::render_dest(&format, &t, file).is_ok());
+            if complete {
+                tracing::info!(
+                    "{}: no lookup match, placed from its own metadata",
+                    file.display()
+                );
+            }
+            !complete
+        });
         let output = self.watches[widx].output.clone();
         let dst = identify::render_dest(&format, &vars, file).map(|r| output.join(r));
         if hold {
@@ -537,6 +549,18 @@ impl Engine {
             Lookup::Matched | Lookup::NoProvider => None,
         };
         let format = self.format_for(widx, Kind::Audiobook, &vars);
+        // The book's own tags fill the whole format: no need to ask the user.
+        let doubt = doubt.filter(|_| {
+            let complete = identify::dir_tag_vars(dir, &first_audio)
+                .is_some_and(|t| format.render_path(&t, None).is_ok());
+            if complete {
+                tracing::info!(
+                    "{}: no lookup match, placed from its own tags",
+                    dir.display()
+                );
+            }
+            !complete
+        });
         let output = self.watches[widx].output.clone();
         let target = format.render_path(&vars, None).map(|t| output.join(t));
         if hold {
