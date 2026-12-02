@@ -4,6 +4,7 @@
 //! library layout, using metadata parsed from file names and (optionally) looked up online.
 
 pub mod action;
+pub mod audiobook;
 pub mod classify;
 pub mod config;
 pub mod extras;

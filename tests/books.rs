@@ -231,6 +231,114 @@ fn several_m4b_files_are_separate_books() {
     );
 }
 
+/// Silent mp3 frames with ID3v2 tags set by `f`.
+fn write_mp3_with(path: &Path, f: impl FnOnce(&mut Tag)) {
+    write_mp3(path, None);
+    let mut tag = Tag::new(TagType::Id3v2);
+    f(&mut tag);
+    tag.save_to_path(path, WriteOptions::default()).unwrap();
+}
+
+#[test]
+fn auto_picks_up_mp3_audiobooks_but_not_music() {
+    let s = Sandbox::new();
+    offline(&s, "auto");
+    // 1. Audiobook words in the release name; untagged.
+    let rel = s
+        .input()
+        .join("Andy Weir - Project Hail Mary (Unabridged) [64kbps]");
+    write_mp3(&rel.join("01.mp3"), None);
+    write_mp3(&rel.join("02.mp3"), None);
+    s.file(
+        "Andy Weir - Project Hail Mary (Unabridged) [64kbps]/cover.jpg",
+        b"jpg",
+    );
+    // 2. Neutral name, audiobook genre, per-disc albums in CD folders.
+    for d in 1..=2 {
+        write_mp3_with(&s.input().join(format!("rip/CD{d}/01.mp3")), |t| {
+            t.set_album(format!("The Martian (Disc {d:02})"));
+            t.set_artist("Andy Weir".into());
+            t.set_title(format!("Track {d}"));
+            t.set_genre("Audiobook".into());
+        });
+    }
+    // 3. Chapter file names.
+    for i in 1..=3 {
+        write_mp3(
+            &s.input()
+                .join(format!("Frank Herbert - Dune/Chapter {i:02}.mp3")),
+            None,
+        );
+    }
+    // 4. A lone mp3 tagged as an audiobook.
+    write_mp3_with(&s.input().join("Artemis.mp3"), |t| {
+        t.set_album("Artemis".into());
+        t.set_artist("Andy Weir".into());
+        t.set_genre("Spoken Word".into());
+    });
+    // Music: left alone.
+    for (i, song) in ["Airbag", "Paranoid Android"].iter().enumerate() {
+        write_mp3_with(
+            &s.input()
+                .join(format!("Radiohead - OK Computer/{:02} - {song}.mp3", i + 1)),
+            |t| {
+                t.set_album("OK Computer".into());
+                t.set_artist("Radiohead".into());
+                t.set_title((*song).into());
+                t.set_genre("Rock".into());
+            },
+        );
+    }
+    write_mp3(&s.input().join("Some Song.mp3"), None);
+
+    let o = s.afrs(&["run"]);
+    assert_ok(&o);
+    assert_eq!(
+        s.library(),
+        [
+            "Andy Weir/Artemis/Artemis.mp3",
+            "Andy Weir/Project Hail Mary/01.mp3",
+            "Andy Weir/Project Hail Mary/02.mp3",
+            "Andy Weir/Project Hail Mary/cover.jpg",
+            "Andy Weir/The Martian/CD1/01.mp3",
+            "Andy Weir/The Martian/CD2/01.mp3",
+            "Frank Herbert/Dune/Chapter 01.mp3",
+            "Frank Herbert/Dune/Chapter 02.mp3",
+            "Frank Herbert/Dune/Chapter 03.mp3",
+        ],
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn chapter_track_titles_do_not_name_the_book() {
+    let s = Sandbox::new();
+    offline(&s, "audiobook");
+    // Artist but no album: the track titles are chapters, the folder names the book.
+    for i in 1..=2 {
+        write_mp3_with(
+            &s.input().join(format!(
+                "Project Hail Mary - Narrated by Ray Porter/{i:02}.mp3"
+            )),
+            |t| {
+                t.set_artist("Andy Weir".into());
+                t.set_title(format!("Chapter {i}"));
+            },
+        );
+    }
+    let o = s.afrs(&["run"]);
+    assert_eq!(
+        s.library(),
+        [
+            "Andy Weir/Project Hail Mary/01.mp3",
+            "Andy Weir/Project Hail Mary/02.mp3"
+        ],
+        "{}",
+        stdout(&o)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn readinglasses_isbn_redirect_chain() {
     let server = MockServer::start().await;

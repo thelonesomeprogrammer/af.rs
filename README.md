@@ -5,7 +5,7 @@
 - **TV episodes:** `S01E02`, `1x02`, multi-episode files, air dates, anime absolute numbers, and season folders and packs. With a TMDB key, it adds canonical show names and episode titles.
 - **Movies:** title, year, editions and `cd1`/`part 2` files. With a TMDB key, it adds canonical titles.
 - **Ebooks:** title, author, series and ISBN come from the EPUB's own metadata or the file name, and are canonicalized through [rreading-glasses](https://github.com/blampe/rreading-glasses) (no key needed).
-- **Audiobooks:** metadata comes from the audio tags (ID3, M4B and more) and the `Author/Series/01 - Title` folder layout. A multi-file book, including `CD1/CD2` folders, moves as **one unit**.
+- **Audiobooks:** metadata comes from the audio tags (ID3, M4B and more) and the `Author/Series/01 - Title` folder layout. A multi-file book, including `CD1/CD2` folders, moves as **one unit** and keeps its file names. MP3 releases are handled too: per-disc albums (`Title (Disc 01)`), `(Unabridged)`, bitrates and `Narrated by …` credits are cleaned up, and in `auto` mode they are told apart from music (see [Kinds](#kinds)).
 - **Books in parts:** `Title (Part 1 of 2)`, `Title - Pt 2`, `Title, Part Two` and `Title (1 of 2)` in names or tags set `part` and `parts`. The title is looked up without the marker, and every part lands in the same book folder (`Sunrise on the Reaping/Part 1/`, `Part 2/`).
 - **Generic files:** you write a regex and a naming template.
 - **Subtitles and extras:** `.srt` files (with their `.en`/`.forced` tags), release `Subs/` folders, `.nfo` files and posters follow their main file.
@@ -24,7 +24,7 @@ services:
     environment:
       AF_INPUT: /data/downloads/complete
       AF_OUTPUT: /data/media
-      AF_KIND: auto             # tv, movies, ebooks and .m4b audiobooks
+      AF_KIND: auto             # tv, movies, ebooks and audiobooks
       # AF_TMDB_API_KEY: "..."  # optional
     volumes:
       - ./config:/config        # journal (undo history) and metadata cache
@@ -88,11 +88,20 @@ kind = "tv"                # auto | tv | movie | ebook | audiobook | generic
 
 | `kind` | Handles |
 | --- | --- |
-| `auto` | Videos (TV if a season/episode is found, otherwise movie), ebooks and single-file audiobooks (`.m4b`, `.aax`) |
+| `auto` | Videos (TV if a season/episode is found, otherwise movie), ebooks and audiobooks. `.m4b`/`.aax` files are always books; MP3 and other audio only when the release looks like an audiobook rather than music (below) |
 | `tv`, `movie` | Video files only |
 | `ebook` | `.epub` `.mobi` `.azw3` `.pdf` `.cbz` ... |
 | `audiobook` | Any audio. A folder of chapters, including `CD1/CD2`, is one book |
 | `generic` | Every file, or those matching `match`. Default format `{original_name}` |
+
+In `auto` mode, a folder of MP3s (or a lone MP3) is an audiobook when any of these hold, and music is left alone otherwise:
+
+- its name says so: `audiobook`, `unabridged`, `abridged`, `narrated by`, `read by`, `Hörbuch`, or an Audible ASIN;
+- the genre tag is `Audiobook`, `Spoken Word` or `Speech`;
+- most files are named like chapters (`Chapter 01.mp3`, `Kapitel 3.mp3`);
+- it plays for 4 hours or more, or for 2 hours or more across files averaging 15 minutes or more.
+
+Use `kind = "audiobook"` for a folder that only holds audiobooks, to treat all of its audio as books.
 
 ### Naming formats
 

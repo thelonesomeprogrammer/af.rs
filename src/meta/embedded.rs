@@ -281,25 +281,43 @@ pub fn parse_opf(opf: &str) -> BookMeta {
     m
 }
 
-/// Metadata from audio tags (ID3, MP4/M4B atoms, Vorbis comments, ...). Audiobook conventions:
-/// album = book title, album artist or artist = author, composer = narrator,
-/// movement name/number = series/index (as written by Audible tools).
-pub fn audio(path: &Path) -> Result<BookMeta> {
-    let tagged = lofty::read_from_path(path)
+/// What one audio file says about itself: book metadata from its tags, plus the track title,
+/// genre and play time used to tell audiobooks from music.
+#[derive(Debug, Clone, Default)]
+pub struct AudioInfo {
+    /// Book metadata; `title` is the album (cleaned of disc markers), never the track title.
+    pub meta: BookMeta,
+    /// The track title: a chapter name in a multi-file book.
+    pub track_title: Option<String>,
+    pub genre: Option<String>,
+    pub duration: std::time::Duration,
+}
+
+/// Read the tags and play time of an audio file (ID3, MP4/M4B atoms, Vorbis comments, ...).
+/// Audiobook conventions: album = book title, album artist or artist = author,
+/// composer = narrator, movement name/number = series/index (as written by Audible tools).
+pub fn audio_info(path: &Path) -> Result<AudioInfo> {
+    use lofty::config::ParseOptions;
+    use lofty::file::AudioFile;
+    let tagged = lofty::probe::Probe::open(path)
+        .and_then(|p| p.options(ParseOptions::new().read_cover_art(false)).read())
         .with_context(|| format!("cannot read tags of {}", path.display()))?;
-    let mut m = BookMeta::default();
+    let mut info = AudioInfo {
+        duration: tagged.properties().duration(),
+        ..Default::default()
+    };
     for tag in tagged.tags() {
         let s = |k: ItemKey| {
             tag.get_string(k)
                 .map(str::to_string)
                 .filter(|v| !v.trim().is_empty())
         };
+        let nonempty = |v: Option<std::borrow::Cow<'_, str>>| {
+            v.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+        };
         let mut b = BookMeta {
-            title: tag
-                .album()
-                .map(|a| a.to_string())
-                .or_else(|| tag.title().map(|t| t.to_string())),
-            author: s(ItemKey::AlbumArtist).or_else(|| tag.artist().map(|a| a.to_string())),
+            title: nonempty(tag.album()).map(|a| crate::parse::book::clean_album(&a)),
+            author: s(ItemKey::AlbumArtist).or_else(|| nonempty(tag.artist())),
             series: s(ItemKey::Movement),
             series_index: s(ItemKey::MovementNumber),
             year: s(ItemKey::RecordingDate)
@@ -327,7 +345,24 @@ pub fn audio(path: &Path) -> Result<BookMeta> {
                 }
             }
         }
-        m.fill_from(b);
+        info.meta.fill_from(b);
+        if info.track_title.is_none() {
+            info.track_title = nonempty(tag.title());
+        }
+        if info.genre.is_none() {
+            info.genre = nonempty(tag.genre());
+        }
+    }
+    Ok(info)
+}
+
+/// Book metadata from the tags of a single-file audiobook: the album, or else the track
+/// title, is the book title. See [`audio_info`].
+pub fn audio(path: &Path) -> Result<BookMeta> {
+    let info = audio_info(path)?;
+    let mut m = info.meta;
+    if m.title.is_none() {
+        m.title = info.track_title;
     }
     Ok(m)
 }
