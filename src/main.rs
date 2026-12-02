@@ -7,7 +7,8 @@ use clap::{Parser, Subcommand};
 use afrs::action::Outcome;
 use afrs::config::Config;
 use afrs::journal::Undone;
-use afrs::pipeline::{Engine, EventResult, Report};
+use afrs::meta::Lookup;
+use afrs::pipeline::{Engine, EventResult, Fix, Report};
 
 fn print_report(report: &Report) {
     for ev in &report.events {
@@ -69,6 +70,37 @@ enum Command {
         /// Files or directories to process; must be inside a configured watch input.
         paths: Vec<PathBuf>,
         /// Override the action for this run (e.g. `test` for a dry run).
+        #[arg(long)]
+        action: Option<afrs::config::Action>,
+    },
+    /// Import one file or folder by hand, with your own metadata.
+    ///
+    /// For something the automatic identification or the metadata providers do not know.
+    /// Values detected from the name and embedded tags are used unless you `--set` them;
+    /// `--set key=` (empty) removes a detected value. A folder moves as one unit.
+    ///
+    /// Example: afrs import "/data/downloads/books/scan.pdf" --kind ebook
+    ///   --set title="My Book" --set author="Jane Doe" --set series="Saga" --set series_index=2
+    Import {
+        /// File or folder to import; must be inside a configured watch input.
+        path: PathBuf,
+        /// Kind of media: tv, movie, ebook, audiobook or generic (default: detected).
+        #[arg(short, long)]
+        kind: Option<afrs::config::Kind>,
+        /// A naming variable, as `key=value` (e.g. `title=My Book`). Repeatable.
+        #[arg(short, long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        /// Naming format for this import only (default: the watch's format).
+        #[arg(long)]
+        format: Option<String>,
+        /// Exact destination relative to the library; overrides the format. A trailing `/`
+        /// keeps the file name.
+        #[arg(long)]
+        dest: Option<String>,
+        /// Also look up online metadata with these values.
+        #[arg(long)]
+        lookup: bool,
+        /// Override the action (e.g. `test` to only show where it would go).
         #[arg(long)]
         action: Option<afrs::config::Action>,
     },
@@ -159,6 +191,61 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 engine.run_paths(paths)?
             };
+            print_report(&report);
+            if report.errors() > 0 {
+                anyhow::bail!("{} file(s) failed", report.errors());
+            }
+            Ok(())
+        }
+        Command::Import {
+            path,
+            kind,
+            set,
+            format,
+            dest,
+            lookup,
+            action,
+        } => {
+            let cfg = load_config(&cli)?;
+            let mut engine = Engine::new(cfg, *action)?;
+            let item = engine.manual_item(path, *kind)?;
+            let mut vars = item.vars.clone();
+            for kv in set {
+                let Some((k, v)) = kv.split_once('=') else {
+                    anyhow::bail!("--set expects KEY=VALUE, got `{kv}`");
+                };
+                let (k, v) = (k.trim(), v.trim());
+                if k.is_empty() {
+                    anyhow::bail!("--set expects KEY=VALUE, got `{kv}`");
+                }
+                if v.is_empty() {
+                    vars.remove(k);
+                } else {
+                    vars.insert(k.to_string(), v.to_string());
+                }
+            }
+            let fix = Fix {
+                kind: item.kind,
+                vars: vars.into_iter().collect(),
+                format: format.clone(),
+                dest: dest.clone(),
+                lookup: *lookup,
+            };
+            let (plan, events) = engine.import(path, &fix)?;
+            match &plan.lookup {
+                Some(Lookup::Matched) => eprintln!("metadata lookup: matched"),
+                Some(Lookup::NoMatch) => {
+                    eprintln!("metadata lookup: no clear match, using your values")
+                }
+                Some(Lookup::Failed(e)) => {
+                    eprintln!("metadata lookup failed ({e}), using your values")
+                }
+                Some(Lookup::NoProvider) => {
+                    eprintln!("metadata lookup: no provider for {}", fix.kind)
+                }
+                None => {}
+            }
+            let report = Report { events };
             print_report(&report);
             if report.errors() > 0 {
                 anyhow::bail!("{} file(s) failed", report.errors());

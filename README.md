@@ -168,6 +168,19 @@ For each held item you can:
 - **Retry automatic** after a config change;
 - **Dismiss** it. A dismissed file is left alone until it changes.
 
+### Adding an item by hand
+
+Sometimes the metadata provider doesn't know a book, or a download got the wrong name. You can import any file or folder from a watch folder with your own data. Click **+ Add item** in the review UI and browse the watch folders, or paste a path. Then fill in the variables yourself (`title`, `author`, `series`, `series_index`, `year`, ...), **Preview**, and **Apply**. Values detected from the file name and embedded tags are filled in to start from. A folder moves as one unit and keeps its inner layout. While the item waits in the list, automatic processing leaves it alone. **Cancel** sends it back to automatic processing.
+
+The same works without the web UI:
+
+```bash
+afrs import "/data/downloads/books/scan_0042.pdf" --kind ebook \
+  --set title="The Lost Book" --set author="Jane Doe" --set series="Saga" --set series_index=2
+```
+
+Detected values are kept unless you `--set` them, and `--set key=` (empty) removes one. Add `--action test` to only print where it would go, `--lookup` to also query the metadata provider with your values, and `--format`/`--dest` to override the naming. The file must be inside a watch input; to add something new, put it there first. Something already placed must be undone (`afrs undo`) before you import it again.
+
 Held items are kept in `/config/review.json`. `general.uncertain` chooses the behaviour: `hold`, or `place` (use the parsed name, as without the UI). It defaults to `hold` when `web.listen` is set and `place` otherwise.
 
 ## CLI
@@ -176,6 +189,8 @@ Held items are kept in `/config/review.json`. `general.uncertain` chooses the be
 afrs watch                     # daemon (the container's default command)
 afrs run [PATHS...]            # process inputs (or the given paths) once and exit
 afrs run --action test         # dry run: print what would happen
+afrs import PATH --kind ebook --set title=... --set author=...
+                               # place one file or folder with your own metadata
 afrs check-config              # validate the configuration
 afrs undo [--last N]           # revert the last N batches (default 1)
 ```

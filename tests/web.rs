@@ -159,3 +159,63 @@ fn password_is_required_when_set() {
         200
     );
 }
+
+#[test]
+fn add_an_item_by_hand() {
+    let s = Sandbox::new();
+    s.file("S01E01 placed.mkv", b"0");
+    let (addr, engine) = start(&s, None);
+    // Something that was never held: a folder of home videos.
+    s.file("home/video.mkv", b"1");
+    let origin = format!("http://{addr}");
+
+    let (st, html) = get(addr, "/add", None);
+    assert_eq!(st, 200);
+    assert!(html.contains(&s.input().display().to_string()), "{html}");
+
+    let dir = afrs::web::util::url_encode(&s.input().display().to_string());
+    let (st, html) = get(addr, &format!("/add?dir={dir}"), None);
+    assert_eq!(st, 200);
+    assert!(html.contains("home/"), "{html}");
+    assert!(html.contains("waiting for review"), "{html}");
+
+    // Nothing outside the watch inputs is listed.
+    let (_, html) = get(addr, "/add?dir=/etc", None);
+    assert!(!html.contains("passwd"), "{html}");
+    let (_, html) = get(addr, &format!("/add?dir={dir}%2F..%2F.."), None);
+    assert!(!html.contains("Import"), "{html}");
+
+    let p = afrs::web::util::url_encode(&s.input().join("home/video.mkv").display().to_string());
+    let (st, _, loc) = post(addr, "/add", Some(&origin), &format!("path={p}"));
+    assert_eq!(st, 303);
+    assert!(loc.starts_with("/item/"), "{loc}");
+    let (_, html) = get(addr, &loc, None);
+    assert!(html.contains("added by hand"), "{html}");
+    assert!(html.contains("Cancel"), "{html}");
+
+    let form = "kind=movie&k=title&v=Family+Trip&k=year&v=2004";
+    let (st, _, back) = post(addr, &format!("{loc}/apply"), Some(&origin), form);
+    assert_eq!(st, 303, "{back}");
+    assert!(
+        s.library()
+            .contains(&"Family Trip (2004)/Family Trip (2004).mkv".to_string()),
+        "{:?}",
+        s.library()
+    );
+
+    // Outside paths and cross-site posts are refused.
+    let (st, html, _) = post(addr, "/add", Some(&origin), "path=%2Fetc%2Fpasswd");
+    assert_eq!(st, 422);
+    assert!(
+        html.contains("not inside any configured watch input"),
+        "{html}"
+    );
+    let (st, _, _) = post(
+        addr,
+        "/add",
+        Some("http://evil.example"),
+        &format!("path={p}"),
+    );
+    assert_eq!(st, 403);
+    drop(engine);
+}
