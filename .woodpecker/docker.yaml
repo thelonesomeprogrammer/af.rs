@@ -1,0 +1,49 @@
+# Multi-arch image build, published to ghcr.io.
+#
+# Required repository secrets:
+#   ghcr_username  GitHub user (or bot) that may push to ghcr.io/thelonesomeprogrammer/af.rs
+#   ghcr_token     a token for that user with the write:packages scope
+
+when:
+  - event: push
+    branch: [main, master]
+  - event: tag
+    ref: refs/tags/v*
+  - event: pull_request
+
+variables:
+  - &image ghcr.io/thelonesomeprogrammer/af.rs
+  - &platforms linux/amd64,linux/arm64
+  - &cache type=registry,ref=ghcr.io/thelonesomeprogrammer/af.rs:buildcache
+
+steps:
+  # Pull requests: build only, nothing is pushed.
+  - name: build
+    image: woodpeckerci/plugin-docker-buildx:5
+    settings:
+      repo: *image
+      platforms: *platforms
+      cache_from: *cache
+      dry_run: true
+    when:
+      - event: pull_request
+
+  # main/master -> :latest, v1.2.3 tags -> :1.2.3, :1.2, :1
+  - name: publish
+    image: woodpeckerci/plugin-docker-buildx:5
+    settings:
+      registry: ghcr.io
+      repo: *image
+      username:
+        from_secret: ghcr_username
+      password:
+        from_secret: ghcr_token
+      platforms: *platforms
+      auto_tag: true
+      cache_from: *cache
+      cache_to: type=registry,ref=ghcr.io/thelonesomeprogrammer/af.rs:buildcache,mode=max
+      label:
+        - org.opencontainers.image.revision=${CI_COMMIT_SHA}
+        - org.opencontainers.image.url=${CI_REPO_URL}
+    when:
+      - event: [push, tag]
