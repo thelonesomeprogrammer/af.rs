@@ -147,7 +147,8 @@ async fn server_errors_fall_back_to_offline_names() {
     for status in [429, 500] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(status))
+            // `Retry-After: 0` keeps the retries of 429 fast.
+            .respond_with(ResponseTemplate::new(status).insert_header("Retry-After", "0"))
             .mount(&server)
             .await;
         let s = Sandbox::new();
@@ -178,4 +179,31 @@ async fn server_errors_fall_back_to_offline_names() {
                     == 0
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limit_is_retried() {
+    let server = MockServer::start().await;
+    // The first request is rate limited, the retry succeeds.
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_got(&server, 1).await;
+    let s = Sandbox::new();
+    config(&s, &server.uri(), Some("k3y"));
+    s.file("game.of.thrones.s01e01.720p.hdtv.x264-ctu.mkv", b"1");
+    let o = s.afrs(&["run"]);
+    assert_ok(&o);
+    assert!(
+        !stderr(&o).contains("metadata lookup failed"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(
+        s.library(),
+        ["Game of Thrones (2011)/Season 01/Game of Thrones - S01E01 - Winter Is Coming.mkv"]
+    );
 }

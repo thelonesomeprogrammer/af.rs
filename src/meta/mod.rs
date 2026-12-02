@@ -65,6 +65,8 @@ impl Http {
     pub fn new(timeout: Duration, cache_dir: Option<PathBuf>, ttl: Duration) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
+            // Statuses are handled in `get_json`, so 429/503 can be retried.
+            .http_status_as_error(false)
             .user_agent(concat!(
                 "afrs/",
                 env!("CARGO_PKG_VERSION"),
@@ -100,18 +102,7 @@ impl Http {
             return Ok(e.body);
         }
 
-        tracing::debug!("GET {key}");
-        let mut req = self.agent.get(url);
-        for (k, v) in headers {
-            req = req.header(*k, *v);
-        }
-        let mut resp = req
-            .call()
-            .with_context(|| format!("request failed: {key}"))?;
-        let body: Value = resp
-            .body_mut()
-            .read_json()
-            .with_context(|| format!("invalid JSON from {key}"))?;
+        let body = self.fetch(url, key, headers)?;
 
         if let Some(p) = &path {
             let entry = CacheEntry {
@@ -133,7 +124,52 @@ impl Http {
         self.memo.lock().unwrap().insert(key.into(), body.clone());
         Ok(body)
     }
+
+    /// GET with retries: rate limits (429) and temporary outages (502/503/504) are retried
+    /// with backoff, honouring `Retry-After` when the server sends it.
+    fn fetch(&self, url: &str, key: &str, headers: &[(&str, &str)]) -> Result<Value> {
+        let mut attempt = 0;
+        loop {
+            tracing::debug!("GET {key}");
+            let mut req = self.agent.get(url);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let mut resp = req
+                .call()
+                .with_context(|| format!("request failed: {key}"))?;
+            let status = resp.status().as_u16();
+            if (200..300).contains(&status) {
+                return resp
+                    .body_mut()
+                    .read_json()
+                    .with_context(|| format!("invalid JSON from {key}"));
+            }
+            if !matches!(status, 429 | 502 | 503 | 504) || attempt >= MAX_RETRIES {
+                anyhow::bail!("request failed: {key}: http status: {status}");
+            }
+            let wait = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::from_secs(1 << attempt))
+                .min(MAX_RETRY_WAIT);
+            attempt += 1;
+            tracing::info!(
+                "{key}: http status {status}, retry {attempt}/{MAX_RETRIES} in {}s",
+                wait.as_secs()
+            );
+            std::thread::sleep(wait);
+        }
+    }
 }
+
+/// Retries after a rate limit or temporary server error (backoff 1s, 2s, 4s, ...).
+const MAX_RETRIES: u32 = 4;
+/// Upper bound for one wait, also for a long `Retry-After`.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 /// All configured metadata providers.
 #[derive(Default)]
