@@ -135,6 +135,55 @@ pub fn url_host(url: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
+/// Entries per page in the paged lists.
+pub const PER_PAGE: usize = 10;
+
+/// One page of a list: 1-based `page` of `pages`, and the slice `range` of the full list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub page: usize,
+    pub pages: usize,
+    pub total: usize,
+    pub range: std::ops::Range<usize>,
+}
+
+/// Page `requested` (a query value, 1-based) of a list of `total` entries, clamped to the
+/// pages that exist. An empty list still has one (empty) page.
+pub fn paginate(total: usize, requested: Option<&str>) -> Page {
+    let pages = total.div_ceil(PER_PAGE).max(1);
+    let page = requested
+        .and_then(|p| p.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, pages);
+    let start = (page - 1) * PER_PAGE;
+    Page {
+        page,
+        pages,
+        total,
+        range: start..(start + PER_PAGE).min(total),
+    }
+}
+
+/// `p` relative to `base` (or whole, when it is not inside).
+pub fn rel(p: &std::path::Path, base: &std::path::Path) -> String {
+    p.strip_prefix(base).unwrap_or(p).display().to_string()
+}
+
+/// "3 min ago" for a Unix timestamp.
+pub fn ago(ts: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let d = now.saturating_sub(ts);
+    match d {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", d / 60),
+        3600..86400 => format!("{} h ago", d / 3600),
+        _ => format!("{} days ago", d / 86400),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +222,17 @@ mod tests {
         assert_eq!(url_host("http://nas:8080/item/1"), Some("nas:8080"));
         assert_eq!(url_host("https://x.example"), Some("x.example"));
         assert_eq!(url_host("nonsense"), None);
+    }
+
+    #[test]
+    fn pages() {
+        let p = paginate(0, None);
+        assert_eq!((p.page, p.pages, p.range), (1, 1, 0..0));
+        let p = paginate(12, Some("2"));
+        assert_eq!((p.page, p.pages, p.range), (2, 2, 10..12));
+        assert_eq!(paginate(12, Some("99")).page, 2);
+        assert_eq!(paginate(12, Some("0")).page, 1);
+        assert_eq!(paginate(12, Some("x")).range, 0..10);
+        assert_eq!(paginate(20, Some("2")).pages, 2);
     }
 }
