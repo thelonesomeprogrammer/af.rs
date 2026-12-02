@@ -102,9 +102,14 @@ pub fn identify(kind: Kind, file: &Path, rel: &Path, pattern: Option<&Regex>) ->
         {
             identify_book(Kind::Audiobook, file, rel, vars)
         }
-        (Kind::Auto, FileClass::Audio) => {
-            Ident::Ignored("audio file (use kind = \"audiobook\" for multi-file audiobooks)".into())
+        (Kind::Auto, FileClass::Audio)
+            if crate::audiobook::looks_like_audiobook(rel, std::slice::from_ref(&file.to_path_buf())) =>
+        {
+            identify_book(Kind::Audiobook, file, rel, vars)
         }
+        (Kind::Auto, FileClass::Audio) => Ident::Ignored(
+            "audio file that does not look like an audiobook (use kind = \"audiobook\" to treat all audio as books)".into(),
+        ),
         (Kind::Audiobook, _) => Ident::Ignored("not an audio file".into()),
         (Kind::Auto, FileClass::Subtitle) => {
             Ident::Ignored("subtitles are handled with their video".into())
@@ -153,8 +158,14 @@ pub fn identify_audiobook_dir(dir: &Path, rel_dir: &Path, first_audio: &Path) ->
     if let Some(n) = dir.file_name().and_then(|n| n.to_str()) {
         vars.insert("original_name".into(), n.into());
     }
-    let mut meta = embedded_meta(Kind::Audiobook, first_audio);
-    // Chapter files often carry the chapter as title and no album: prefer the folder then.
+    // Only the album names the book: a chapter file's track title is the chapter's.
+    let mut meta = embedded::audio_info(first_audio)
+        .map(|i| i.meta)
+        .unwrap_or_else(|e| {
+            tracing::debug!("no embedded metadata in {}: {e:#}", first_audio.display());
+            BookMeta::default()
+        });
+    // Chapter files often carry no album, or no artist: prefer the folder then.
     let from_dirs = book::parse(rel_dir, true);
     if meta.title.is_none() || meta.author.is_none() {
         let tags = std::mem::take(&mut meta);

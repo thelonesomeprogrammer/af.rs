@@ -194,7 +194,11 @@ impl Engine {
             let w = &self.watches[widx];
             if path != w.input
                 && matches!(w.cfg.kind, Kind::Audiobook | Kind::Auto)
-                && is_book_dir(path, w.cfg.kind)
+                && is_book_dir(
+                    path,
+                    path.strip_prefix(&w.input).unwrap_or(path),
+                    w.cfg.kind,
+                )
             {
                 self.process_audiobook_dir(widx, path, report);
                 return;
@@ -990,38 +994,55 @@ fn is_disc_dir(p: &Path) -> bool {
         .is_some_and(|n| RE.is_match(n))
 }
 
-/// Is `dir` one multi-file audiobook? True when it directly holds audio chapters (for
-/// `kind = "auto"` only m4b/aax files count), or only disc folders (`CD1`, `Disc 2`) that do.
-fn is_book_dir(dir: &Path, kind: Kind) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return false;
-    };
-    let (mut audio, mut single, mut discs, mut others) = (0, 0, Vec::new(), 0);
+/// Audio files directly in `dir`, its disc folders (`CD1`, `Disc 2`) and how many other
+/// folders it has.
+fn scan_book_dir(dir: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>, usize)> {
+    let rd = fs::read_dir(dir).ok()?;
+    let (mut audio, mut discs, mut others) = (Vec::new(), Vec::new(), 0);
     for e in rd.flatten() {
         let p = e.path();
-        if is_hidden(&p) {
+        if is_hidden(&p) || is_partial(&p) {
             continue;
         }
         match e.file_type() {
             Ok(t) if t.is_dir() && is_disc_dir(&p) => discs.push(p),
             Ok(t) if t.is_dir() => others += 1,
-            Ok(t) if t.is_file() && classify(&p) == FileClass::Audio => {
-                if kind == Kind::Auto && !is_single_file_book(&p) {
-                    continue;
-                }
-                audio += 1;
-                if is_single_file_book(&p) {
-                    single += 1;
-                }
-            }
+            Ok(t) if t.is_file() && classify(&p) == FileClass::Audio => audio.push(p),
             _ => {}
         }
     }
-    if audio > 0 {
-        // Several .m4b files side by side are usually separate books.
-        return !(audio >= 2 && single == audio);
+    audio.sort();
+    discs.sort();
+    Some((audio, discs, others))
+}
+
+/// Is `dir` (at `rel` inside the watch input) one multi-file audiobook? True when it directly
+/// holds audio chapters, or only disc folders (`CD1`, `Disc 2`) that do. Several `.m4b` files
+/// side by side are separate books. For `kind = "auto"`, other audio (mp3, ...) must also
+/// look like an audiobook rather than music (see [`crate::audiobook`]).
+fn is_book_dir(dir: &Path, rel: &Path, kind: Kind) -> bool {
+    let Some((mut audio, discs, others)) = scan_book_dir(dir) else {
+        return false;
+    };
+    if audio.is_empty() {
+        if others > 0 || discs.is_empty() {
+            return false;
+        }
+        for d in &discs {
+            if let Some((a, _, _)) = scan_book_dir(d) {
+                audio.extend(a);
+            }
+        }
+    } else if audio.len() >= 2 && audio.iter().all(|p| is_single_file_book(p)) {
+        return false;
     }
-    others == 0 && !discs.is_empty() && discs.iter().any(|d| is_book_dir(d, kind))
+    if audio.is_empty() {
+        return false;
+    }
+    if kind == Kind::Auto && !audio.iter().any(|p| is_single_file_book(p)) {
+        return crate::audiobook::looks_like_audiobook(rel, &audio);
+    }
+    true
 }
 
 fn is_hidden(p: &Path) -> bool {

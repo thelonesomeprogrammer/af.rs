@@ -289,7 +289,7 @@ Andy Weir - Project Hail Mary (2021) [B08G9PRS1K].m4b
 andy weir - the martian.epub
     => [ebook] Andy Weir/The Martian.epub
 Some Album/01 - Track.mp3
-    => IGNORED (audio file (use kind = "audiobook" for multi-file audiobooks))
+    => IGNORED (audio file that does not look like an audiobook (use kind = "audiobook" to treat all audio as books))
 
 ## Ignored
 Inception.2010.1080p.BluRay.x264-GRP/sample.mkv

@@ -99,6 +99,71 @@ pub fn take_part(m: &mut BookMeta) {
     }
 }
 
+/// Split a narrator credit off a release name: `(Narrated by Ray Porter)`, `[Read by X]`,
+/// `Title - Narrated by X`, `Title, read by X (2021)`. Returns the name without it.
+pub fn split_narrator(name: &str) -> Option<(String, String)> {
+    if let Some(c) =
+        re!(r"(?i)[\s,]*[(\[]\s*(?:narrated|read)\s+by\s+([^)\]]+?)\s*[)\]]").captures(name)
+    {
+        let whole = c.get(0).unwrap();
+        let rest = format!("{} {}", &name[..whole.start()], &name[whole.end()..]);
+        return Some((rest.trim().to_string(), tidy(&c[1])));
+    }
+    // Unbracketed: runs to the end, or to the next " - " or bracket.
+    let c = re!(r"(?i)(?:\s*[-,]\s*|\s+)(?:narrated|read)\s+by\s+(.+?)(\s*$|\s+-\s|\s*[(\[])")
+        .captures(name)?;
+    let whole = c.get(0).unwrap();
+    let rest = format!(
+        "{}{}{}",
+        &name[..whole.start()],
+        &c[2],
+        &name[whole.end()..]
+    );
+    Some((rest.trim().to_string(), tidy(&c[1])))
+}
+
+/// Drop audio release noise from a name: `(MP3 64kbps)`, `(Unabridged)`, and trailing
+/// `64k`, `128kbps`, `MP3`, `Unabridged`, `Audiobook` tokens. Words inside a title are kept
+/// ("The Unabridged Journals").
+pub fn strip_audio_noise(name: &str) -> String {
+    const TOKEN: &str = r"\d{2,3}\s?k(?:bps)?|mp3|m4b|aac|vbr|cbr|unabridged|abridged|audio[\s._-]?books?|h(?:ö|oe)rbuch";
+    static PAREN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)\s*[(\[][^()\[\]]*\b(?:{TOKEN})\b[^()\[\]]*[)\]]"
+        ))
+        .unwrap()
+    });
+    static TRAILING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"(?i)(?:^|[\s._,-]+)(?:{TOKEN})$")).unwrap());
+    let mut s = PAREN.replace_all(name, "").into_owned();
+    while let Some(m) = TRAILING.find(&s) {
+        if m.start() == 0 {
+            break;
+        }
+        s.truncate(m.start());
+    }
+    s.trim().to_string()
+}
+
+/// Clean an album tag used as a book title: per-disc albums of CD rips (`Title (Disc 01)`,
+/// `Title - CD2`, `Title, Disc 3 of 10`) and `(Unabridged)`. Part markers are kept for
+/// [`take_part`].
+pub fn clean_album(album: &str) -> String {
+    const DISC: &str = r"(?:cd|disc|disk)\s*\d+(?:\s*(?:of|/)\s*\d+)?";
+    static BRACKETED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)\s*[(\[]\s*(?:{DISC}|(?:un)?abridged)\s*[)\]]"
+        ))
+        .unwrap()
+    });
+    static BARE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"(?i)(?:\s*[-,:]\s*|\s+){DISC}\s*$")).unwrap());
+    let s = BRACKETED.replace_all(album, "");
+    let s = BARE.replace(&s, "");
+    let s = s.trim();
+    if s.is_empty() { album.trim() } else { s }.to_string()
+}
+
 /// Parse one name (a file stem or folder name).
 pub fn parse_name(name: &str) -> BookMeta {
     let mut m = BookMeta {
@@ -106,6 +171,16 @@ pub fn parse_name(name: &str) -> BookMeta {
         isbn: find_isbn(name),
         ..Default::default()
     };
+    let unnarrated = split_narrator(name);
+    let name = match unnarrated {
+        Some((rest, narrator)) => {
+            m.narrator = Some(narrator);
+            rest
+        }
+        None => name.to_string(),
+    };
+    let name = strip_audio_noise(&name);
+    let name = name.as_str();
     let unsplit = split_part(name);
     let name = match &unsplit {
         Some((rest, part, parts)) => {
@@ -126,6 +201,7 @@ pub fn parse_name(name: &str) -> BookMeta {
         m.year = Some(c[1].to_string());
         s.truncate(c.get(0).unwrap().start());
     }
+    let mut s = strip_audio_noise(&s);
     // "Title (Series #3) - Author"
     if let Some(c) = re!(
         r"(?i)^(.+?)\s*\(([^()]+?),?\s*(?:#|book\s*|vol\.?\s*|volume\s*)(\d+(?:\.\d+)?)\)\s+-\s+(.+)$"
@@ -374,6 +450,72 @@ mod tests {
         take_part(&mut m);
         assert_eq!(m.title.as_deref(), Some("Sunrise on the Reaping"));
         assert_eq!(pp(&m), some("1", Some("2")));
+    }
+
+    #[test]
+    fn audio_release_names() {
+        let m = n("Andy Weir - Project Hail Mary (Unabridged) [64kbps]");
+        assert_eq!(m.author.as_deref(), Some("Andy Weir"));
+        assert_eq!(m.title.as_deref(), Some("Project Hail Mary"));
+
+        let m = n("Project Hail Mary by Andy Weir, Narrated by Ray Porter (MP3 128kbps)");
+        assert_eq!(m.title.as_deref(), Some("Project Hail Mary"));
+        assert_eq!(m.author.as_deref(), Some("Andy Weir"));
+        assert_eq!(m.narrator.as_deref(), Some("Ray Porter"));
+
+        let m = n("Andy Weir - Project Hail Mary - Read by Ray Porter (2021)");
+        assert_eq!(m.title.as_deref(), Some("Project Hail Mary"));
+        assert_eq!(m.narrator.as_deref(), Some("Ray Porter"));
+        assert_eq!(m.year.as_deref(), Some("2021"));
+
+        let m = n("Andy Weir - Project Hail Mary (Narrated by Ray Porter) (2021) MP3 Unabridged");
+        assert_eq!(m.title.as_deref(), Some("Project Hail Mary"));
+        assert_eq!(m.narrator.as_deref(), Some("Ray Porter"));
+
+        let m = n("Andy Weir - Project Hail Mary_Unabridged_64k");
+        assert_eq!(m.title.as_deref(), Some("Project Hail Mary"));
+
+        let m = n("Andy Weir - Project Hail Mary (2021) 128kbps");
+        assert_eq!(m.title.as_deref(), Some("Project Hail Mary"));
+        assert_eq!(m.year.as_deref(), Some("2021"));
+
+        let m = n("Suzanne Collins - Sunrise on the Reaping (Part 1 of 2) (Unabridged) MP3");
+        assert_eq!(m.title.as_deref(), Some("Sunrise on the Reaping"));
+        assert_eq!(m.part.as_deref(), Some("1"));
+
+        // Words that are part of a title stay.
+        let m = n("Sylvia Plath - The Unabridged Journals of Sylvia Plath");
+        assert_eq!(
+            m.title.as_deref(),
+            Some("The Unabridged Journals of Sylvia Plath")
+        );
+        assert_eq!(n("Audiobook").title.as_deref(), Some("Audiobook"));
+    }
+
+    #[test]
+    fn album_cleanup() {
+        assert_eq!(
+            clean_album("Project Hail Mary (Disc 01)"),
+            "Project Hail Mary"
+        );
+        assert_eq!(clean_album("Project Hail Mary - CD2"), "Project Hail Mary");
+        assert_eq!(
+            clean_album("Project Hail Mary, Disc 3 of 10"),
+            "Project Hail Mary"
+        );
+        assert_eq!(
+            clean_album("Project Hail Mary [CD 3/10]"),
+            "Project Hail Mary"
+        );
+        assert_eq!(
+            clean_album("Project Hail Mary (Unabridged)"),
+            "Project Hail Mary"
+        );
+        assert_eq!(
+            clean_album("Sunrise on the Reaping (Part 1 of 2)"),
+            "Sunrise on the Reaping (Part 1 of 2)"
+        );
+        assert_eq!(clean_album("Disc 1"), "Disc 1");
     }
 
     #[test]
