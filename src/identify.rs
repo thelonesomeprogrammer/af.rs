@@ -131,6 +131,32 @@ fn embedded_meta(kind: Kind, file: &Path) -> BookMeta {
     })
 }
 
+/// Variables from a book file's embedded metadata alone (EPUB package document or audio
+/// tags), plus the base variables. `None` if the file carries no title, or for other kinds.
+pub fn tag_vars(kind: Kind, file: &Path) -> Option<Vars> {
+    if !matches!(kind, Kind::Ebook | Kind::Audiobook) {
+        return None;
+    }
+    tags_into_vars(embedded_meta(kind, file), base_vars(file))
+}
+
+/// Like [`tag_vars`], for a multi-file audiobook folder: the tags of its first audio file.
+pub fn dir_tag_vars(dir: &Path, first_audio: &Path) -> Option<Vars> {
+    let meta = embedded::audio_info(first_audio).ok()?.meta;
+    let mut vars = Vars::new();
+    if let Some(n) = dir.file_name().and_then(|n| n.to_str()) {
+        vars.insert("original_name".into(), n.into());
+    }
+    tags_into_vars(meta, vars)
+}
+
+fn tags_into_vars(mut meta: BookMeta, mut vars: Vars) -> Option<Vars> {
+    book::take_part(&mut meta);
+    meta.title.as_ref()?;
+    meta.into_vars(&mut vars);
+    Some(vars)
+}
+
 fn identify_book(kind: Kind, file: &Path, rel: &Path, mut vars: Vars) -> Ident {
     let mut meta = embedded_meta(kind, file);
     meta.fill_from(book::parse(rel, false));

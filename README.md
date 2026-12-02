@@ -166,6 +166,7 @@ A download is held when:
 
 - its name cannot be parsed (no season/episode for `kind = "tv"`, no movie or book title);
 - the metadata provider (TMDB, rreading-glasses) finds no clear match, or the lookup fails. A failed lookup is retried automatically at the next scan;
+  books and audiobooks whose own metadata (EPUB package or audio tags) already fills every required field of the naming format are placed from those tags instead;
 - the naming format needs a variable that was not found;
 - the file action fails (for example, permission denied).
 
