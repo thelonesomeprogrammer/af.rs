@@ -23,6 +23,10 @@ pub struct BookMeta {
     pub asin: Option<String>,
     pub narrator: Option<String>,
     pub language: Option<String>,
+    /// For a book released in several parts ("Part 1 of 2"): this part's number...
+    pub part: Option<String>,
+    /// ...and the number of parts, when known.
+    pub parts: Option<String>,
 }
 
 impl BookMeta {
@@ -40,7 +44,9 @@ impl BookMeta {
             isbn,
             asin,
             narrator,
-            language
+            language,
+            part,
+            parts
         );
     }
 
@@ -55,6 +61,8 @@ impl BookMeta {
             ("asin", self.asin),
             ("narrator", self.narrator),
             ("language", self.language),
+            ("part", self.part),
+            ("parts", self.parts),
         ];
         for (k, val) in pairs {
             if let Some(val) = val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
@@ -75,6 +83,8 @@ impl BookMeta {
             asin: g("asin"),
             narrator: g("narrator"),
             language: g("language"),
+            part: g("part"),
+            parts: g("parts"),
         }
     }
 }
@@ -304,6 +314,7 @@ pub fn audio(path: &Path) -> Result<BookMeta> {
             asin: None,
             narrator: s(ItemKey::Composer),
             language: s(ItemKey::Language),
+            ..Default::default()
         };
         // ASIN/ISBN often hide in free-form or comment fields.
         for item in tag.items() {

@@ -170,6 +170,51 @@ fn audiobook_folder_moves_as_one_unit() {
 }
 
 #[test]
+fn book_in_parts_shares_one_folder() {
+    let s = Sandbox::new();
+    offline(&s, "audiobook");
+    // Part 1: the marker is in the folder name. Part 2: only in the album tag.
+    let p1 = s
+        .input()
+        .join("Suzanne Collins - Sunrise on the Reaping (Part 1 of 2)");
+    write_mp3(&p1.join("01.mp3"), None);
+    write_mp3(&p1.join("02.mp3"), None);
+    let p2 = s.input().join("sotr2");
+    write_mp3(
+        &p2.join("01.mp3"),
+        Some((
+            "Sunrise on the Reaping (Part 2 of 2)",
+            "Suzanne Collins",
+            "Jefferson White",
+        )),
+    );
+    let o = s.afrs(&["run"]);
+    assert_eq!(
+        s.library(),
+        [
+            "Suzanne Collins/Sunrise on the Reaping/Part 1/01.mp3",
+            "Suzanne Collins/Sunrise on the Reaping/Part 1/02.mp3",
+            "Suzanne Collins/Sunrise on the Reaping/Part 2/01.mp3",
+        ],
+        "{}",
+        stdout(&o)
+    );
+
+    // Ebooks get a suffix instead of a folder.
+    let s = Sandbox::new();
+    offline(&s, "ebook");
+    s.file(
+        "Suzanne Collins - Sunrise on the Reaping, Part 1.epub",
+        b"x",
+    );
+    s.afrs(&["run"]);
+    assert_eq!(
+        s.library(),
+        ["Suzanne Collins/Sunrise on the Reaping - Part 1.epub"]
+    );
+}
+
+#[test]
 fn several_m4b_files_are_separate_books() {
     let s = Sandbox::new();
     offline(&s, "auto");

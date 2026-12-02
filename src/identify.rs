@@ -16,9 +16,9 @@ pub const TV_DATE_FORMAT: &str =
     "{show}[ ({year})]/Season {season}/{show} - {air_date}[ - {episode_title}]";
 pub const TV_ABSOLUTE_FORMAT: &str = "{show}[ ({year})]/{show} - {absolute:02}[ - {episode_title}]";
 pub const MOVIE_FORMAT: &str = "{title}[ ({year})]/{title}[ ({year})][ - pt{part}]";
-pub const EBOOK_FORMAT: &str = "{author}/[{series}/]{title}";
+pub const EBOOK_FORMAT: &str = "{author}/[{series}/]{title}[ - Part {part}]";
 /// Ends with `/`: a folder; files keep their names inside it.
-pub const AUDIOBOOK_FORMAT: &str = "{author}/[{series}/][{series_index} - ]{title}/";
+pub const AUDIOBOOK_FORMAT: &str = "{author}/[{series}/][{series_index} - ]{title}[/Part {part}]/";
 
 /// Result of identifying one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +129,7 @@ fn embedded_meta(kind: Kind, file: &Path) -> BookMeta {
 fn identify_book(kind: Kind, file: &Path, rel: &Path, mut vars: Vars) -> Ident {
     let mut meta = embedded_meta(kind, file);
     meta.fill_from(book::parse(rel, false));
+    book::take_part(&mut meta);
     if meta.title.is_none() {
         return Ident::Unidentified("no book title found".into());
     }
@@ -162,6 +163,7 @@ pub fn identify_audiobook_dir(dir: &Path, rel_dir: &Path, first_audio: &Path) ->
     } else {
         meta.fill_from(from_dirs);
     }
+    book::take_part(&mut meta);
     if meta.title.is_none() {
         return Ident::Unidentified("no book title found".into());
     }

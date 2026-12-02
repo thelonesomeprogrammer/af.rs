@@ -1,7 +1,11 @@
 //! Book and audiobook names: `Author - Title`, `Author - Series 03 - Title`,
 //! `Title (Series #3)`, `Title by Author`, and `Author/Series/01 - Title/` folder layouts.
+//! Books split into parts (`Title (Part 1 of 2)`, `Title - Pt 2`) carry `part`/`parts`.
 
 use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use super::common::{clean_title, fix_case, re};
 use crate::meta::embedded::{BookMeta, find_asin, find_isbn};
@@ -17,12 +21,99 @@ fn tidy(s: &str) -> String {
     fix_case(s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | ',' | '~')))
 }
 
+fn part_number(s: &str) -> Option<String> {
+    const WORDS: [&str; 12] = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+        "twelve",
+    ];
+    let s = s.trim().to_ascii_lowercase();
+    if let Some(i) = WORDS.iter().position(|w| *w == s) {
+        return Some((i + 1).to_string());
+    }
+    let n: u32 = s.parse().ok()?;
+    (n > 0).then(|| n.to_string())
+}
+
+/// Split a "part N [of M]" marker off a book name or title: `Sunrise on the Reaping (Part 1 of
+/// 2)`, `Title [Pt. 2]`, `Title, Part Two`, `Title - Part 1 - Author`, `Title (1 of 2)`.
+/// Returns the name without the marker, the part and the number of parts. A name that is
+/// nothing but a marker (`Part 01`, a chapter file) is left alone.
+pub fn split_part(name: &str) -> Option<(String, String, Option<String>)> {
+    const N: &str = r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)";
+    static BRACKETED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+        r"(?i)[\s._]*[(\[]\s*(?:(?:part|pt\.?)[\s._]*{N}(?:[\s._]*(?:of|/)[\s._]*{N})?|(\d{{1,2}})\s*of\s*(\d{{1,2}}))\s*[)\]]"
+        ))
+        .unwrap()
+    });
+    // Unbracketed: only at the end, or before " - ", " by ", "(" or "[".
+    static BARE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+        r"(?i)(?:\s*[-,:]\s*|[\s._]+)(?:part|pt\.?)[\s._]*{N}(?:[\s._]*(?:of|/)[\s._]*{N})?(\s*$|\s+-\s|\s+by\s|\s*[(\[])"
+        ))
+        .unwrap()
+    });
+    let (rest, part, parts) = if let Some(c) = BRACKETED.captures(name) {
+        let whole = c.get(0).unwrap();
+        let part = c.get(1).or(c.get(3)).map(|m| m.as_str())?;
+        let parts = c.get(2).or(c.get(4)).map(|m| m.as_str());
+        let rest = format!("{}{}", &name[..whole.start()], &name[whole.end()..]);
+        (rest, part, parts)
+    } else {
+        let c = BARE.captures(name)?;
+        let whole = c.get(0).unwrap();
+        let rest = format!(
+            "{}{}{}",
+            &name[..whole.start()],
+            &c[3],
+            &name[whole.end()..]
+        );
+        (rest, c.get(1)?.as_str(), c.get(2).map(|m| m.as_str()))
+    };
+    let rest = rest.trim().to_string();
+    if !rest.chars().any(char::is_alphabetic) {
+        return None;
+    }
+    let part = part_number(part)?;
+    let parts = parts.and_then(part_number);
+    if parts
+        .as_deref()
+        .is_some_and(|t| t.parse::<u32>().unwrap() < part.parse().unwrap())
+    {
+        return None;
+    }
+    Some((rest, part, parts))
+}
+
+/// Move a part marker from the title into `part`/`parts` (for titles from embedded tags, which
+/// often read `Title (Part 1 of 2)`). Parts already known are kept.
+pub fn take_part(m: &mut BookMeta) {
+    if let Some((title, part, parts)) = m.title.as_deref().and_then(split_part) {
+        m.title = Some(title);
+        if m.part.is_none() {
+            m.part = Some(part);
+            m.parts = parts;
+        } else if m.parts.is_none() {
+            m.parts = parts;
+        }
+    }
+}
+
 /// Parse one name (a file stem or folder name).
 pub fn parse_name(name: &str) -> BookMeta {
     let mut m = BookMeta {
         asin: find_asin(name),
         isbn: find_isbn(name),
         ..Default::default()
+    };
+    let unsplit = split_part(name);
+    let name = match &unsplit {
+        Some((rest, part, parts)) => {
+            m.part = Some(part.clone());
+            m.parts = parts.clone();
+            rest.as_str()
+        }
+        None => name,
     };
     // Drop bracketed tags: [B08G9PRS1K], [epub], (retail), {z-lib.org}, ...
     let mut s = re!(r"\[[^\]]*\]|\{[^}]*\}|\((?i:retail|epub|mobi|azw3|pdf|unabridged|abridged|z-lib(?:\.org)?|ebook|audiobook|m4b|mp3)\)")
@@ -233,6 +324,56 @@ mod tests {
             Some("CD1"),
             "disc folders are not book units by themselves"
         );
+    }
+
+    #[test]
+    fn parts() {
+        let pp = |m: &BookMeta| (m.part.clone(), m.parts.clone());
+        let some = |a: &str, b: Option<&str>| (Some(a.to_string()), b.map(str::to_string));
+
+        let m = n("Suzanne Collins - Sunrise on the Reaping (Part 1 of 2)");
+        assert_eq!(m.author.as_deref(), Some("Suzanne Collins"));
+        assert_eq!(m.title.as_deref(), Some("Sunrise on the Reaping"));
+        assert_eq!(pp(&m), some("1", Some("2")));
+
+        let m = n("Suzanne Collins - Sunrise on the Reaping - Part 2 of 2");
+        assert_eq!(m.author.as_deref(), Some("Suzanne Collins"));
+        assert_eq!(m.title.as_deref(), Some("Sunrise on the Reaping"));
+        assert_eq!(pp(&m), some("2", Some("2")));
+
+        let m = n("Sunrise on the Reaping, Part Two by Suzanne Collins");
+        assert_eq!(m.title.as_deref(), Some("Sunrise on the Reaping"));
+        assert_eq!(m.author.as_deref(), Some("Suzanne Collins"));
+        assert_eq!(pp(&m), some("2", None));
+
+        let m = n("Sunrise.on.the.Reaping.Part.1.of.2");
+        assert_eq!(m.title.as_deref(), Some("Sunrise on the Reaping"));
+        assert_eq!(pp(&m), some("1", Some("2")));
+
+        let m = n("Sunrise on the Reaping [Pt. 1] (The Hunger Games #5) - Suzanne Collins");
+        assert_eq!(m.title.as_deref(), Some("Sunrise on the Reaping"));
+        assert_eq!(m.series_index.as_deref(), Some("5"));
+        assert_eq!(pp(&m), some("1", None));
+
+        let m = n("Suzanne Collins - Sunrise on the Reaping (1 of 2) (2025)");
+        assert_eq!(m.title.as_deref(), Some("Sunrise on the Reaping"));
+        assert_eq!(m.year.as_deref(), Some("2025"));
+        assert_eq!(pp(&m), some("1", Some("2")));
+
+        // Not parts: chapter files, words that merely contain "part", impossible counts.
+        assert_eq!(pp(&n("Part 01")), (None, None));
+        assert_eq!(n("Part 01").title.as_deref(), Some("Part 01"));
+        assert_eq!(pp(&n("Jane Doe - The Departure 2")), (None, None));
+        assert_eq!(pp(&n("Jane Doe - Counterpart")), (None, None));
+        assert_eq!(pp(&n("Jane Doe - Title (Part 3 of 2)")), (None, None));
+
+        let mut m = BookMeta {
+            title: Some("Sunrise on the Reaping (Part 1 of 2)".into()),
+            ..Default::default()
+        };
+        take_part(&mut m);
+        assert_eq!(m.title.as_deref(), Some("Sunrise on the Reaping"));
+        assert_eq!(pp(&m), some("1", Some("2")));
     }
 
     #[test]

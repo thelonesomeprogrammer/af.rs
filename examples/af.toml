@@ -44,14 +44,14 @@ kind = "movie"
 input = "/data/downloads/books"
 output = "/data/media/books"
 kind = "ebook"
-# format = "{author}/[{series}/]{title}"
+# format = "{author}/[{series}/]{title}[ - Part {part}]"
 
 [[watch]]
 input = "/data/downloads/audiobooks"
 output = "/data/media/audiobooks"
 kind = "audiobook"
 # A format ending in "/" names a folder; files keep their own names inside it.
-# format = "{author}/[{series}/][{series_index} - ]{title}/"
+# format = "{author}/[{series}/][{series_index} - ]{title}[/Part {part}]/"
 
 [[watch]]
 input = "/data/downloads/scans"
