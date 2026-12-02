@@ -3,7 +3,6 @@
 
 mod common;
 
-
 use afrs::config::{Config, Kind};
 use afrs::pipeline::{Engine, EventResult, Fix};
 use afrs::review::HoldReason;

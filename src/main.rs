@@ -297,6 +297,12 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    // SurrealDB's storage thread pool defaults to 16 workers, sized for a database server.
+    // afrs runs a few small queries at a time: use its minimum unless set explicitly.
+    if std::env::var_os("SURREAL_KVS_THREADPOOL_SIZE").is_none() {
+        // SAFETY: nothing else runs yet; no other thread can read the environment.
+        unsafe { std::env::set_var("SURREAL_KVS_THREADPOOL_SIZE", "4") };
+    }
     let cli = Cli::parse();
     init_logging(cli.verbose);
     match run(cli) {

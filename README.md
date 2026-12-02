@@ -10,7 +10,7 @@
 - **Generic files:** you write a regex and a naming template.
 - **Subtitles and extras:** `.srt` files (with their `.en`/`.forced` tags), release `Subs/` folders, `.nfo` files and posters follow their main file.
 - **Safe:** nothing is touched until a download has settled. Writes are atomic (temp file plus rename). A journal remembers every operation, so files are never processed twice and `afrs undo` (or the History page) reverts whole batches.
-- **Tiny:** one static binary of about 9 MB in a `scratch` image. It uses about 2–3 MB of RAM while idle, with no database. An optional [review UI](#review-ui) is there for the rare file it cannot identify by itself.
+- **Self-contained:** one static binary (about 60 MB, an embedded database included) in a `scratch` image, using about 50 MB of RAM while idle; the database's caches are capped at 16 MiB each. An optional [review UI](#review-ui) is there for the rare file it cannot identify by itself.
 
 ## Quick start
 
@@ -56,7 +56,7 @@ Everything `afrs` must remember across restarts lives in one embedded [SurrealDB
 - the **metadata cache** (provider responses, for `cache_ttl_hours`; expired entries are pruned at start);
 - the **audiobook scan cache**: whether an mp3 folder is a book or music needs its tags and play times, so the answer is kept until the files change. A restart no longer re-reads every music folder.
 
-Writes are transactional, so a crash never leaves half an operation behind. The database is locked by one process: while the daemon runs, `afrs undo`, `afrs run` and `afrs import` refuse to start (dry runs with `--action test` still work, without the saved history). Use the web UI's **History** page to undo, or stop the daemon first.
+Writes are transactional, so a crash never leaves half an operation behind. The database's storage thread pool defaults to 4 workers; set `SURREAL_KVS_THREADPOOL_SIZE` to change it. The database is locked by one process: while the daemon runs, `afrs undo`, `afrs run` and `afrs import` refuse to start (dry runs with `--action test` still work, without the saved history). Use the web UI's **History** page to undo, or stop the daemon first.
 
 Upgrading from a version that used `journal.jsonl`, `review.json` and `cache/`: they are imported into the new database on first start and renamed to `*.imported`.
 

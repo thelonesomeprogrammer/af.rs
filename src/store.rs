@@ -31,6 +31,8 @@ pub const DISMISSED: &str = "dismissed";
 pub const HTTP_CACHE: &str = "http_cache";
 pub const SCAN_CACHE: &str = "scan_cache";
 const COUNTER: &str = "counter";
+/// Block cache and memtable size of the database.
+const CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct Store {
     /// Always `Some` until dropped.
@@ -69,7 +71,15 @@ impl Store {
         }
         let rt = runtime()?;
         let target = path.display().to_string();
-        let db = on(&rt, async move { Surreal::new::<SurrealKv>(target).await }).map_err(|e| {
+        // SurrealKV sizes its caches for a database server (block cache up to half the RAM,
+        // memtable up to 1 GiB). afrs keeps a few MB of state: cap both.
+        let config = surrealdb::opt::Config::new()
+            .datastore_option("surrealkv_block_cache_capacity", CACHE_BYTES)
+            .datastore_option("surrealkv_max_memtable_size", CACHE_BYTES);
+        let db = on(&rt, async move {
+            Surreal::new::<SurrealKv>((target, config)).await
+        })
+        .map_err(|e| {
             anyhow!(
                 "cannot open database {}: {e} (is another afrs process using it?)",
                 path.display()
