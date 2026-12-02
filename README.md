@@ -6,6 +6,7 @@
 - **Movies:** title, year, editions and `cd1`/`part 2` files. With a TMDB key, it adds canonical titles.
 - **Ebooks:** title, author, series and ISBN come from the EPUB's own metadata or the file name, and are canonicalized through [rreading-glasses](https://github.com/blampe/rreading-glasses) (no key needed).
 - **Audiobooks:** metadata comes from the audio tags (ID3, M4B and more) and the `Author/Series/01 - Title` folder layout. A multi-file book, including `CD1/CD2` folders, moves as **one unit**.
+- **Books in parts:** `Title (Part 1 of 2)`, `Title - Pt 2`, `Title, Part Two` and `Title (1 of 2)` in names or tags set `part` and `parts`. The title is looked up without the marker, and every part lands in the same book folder (`Sunrise on the Reaping/Part 1/`, `Part 2/`).
 - **Generic files:** you write a regex and a naming template.
 - **Subtitles and extras:** `.srt` files (with their `.en`/`.forced` tags), release `Subs/` folders, `.nfo` files and posters follow their main file.
 - **Safe:** nothing is touched until a download has settled. Writes are atomic (temp file plus rename). A journal remembers every operation, so files are never processed twice and `afrs undo` reverts whole batches.
@@ -118,8 +119,8 @@ The extension is appended automatically unless the format uses `{ext}`. Names ar
 | TV (by date) | `{show}[ ({year})]/Season {season}/{show} - {air_date}[ - {episode_title}]` |
 | TV (absolute) | `{show}[ ({year})]/{show} - {absolute:02}[ - {episode_title}]` |
 | Movie | `{title}[ ({year})]/{title}[ ({year})][ - pt{part}]` |
-| Ebook | `{author}/[{series}/]{title}` |
-| Audiobook | `{author}/[{series}/][{series_index} - ]{title}/` |
+| Ebook | `{author}/[{series}/]{title}[ - Part {part}]` |
+| Audiobook | `{author}/[{series}/][{series_index} - ]{title}[/Part {part}]/` |
 
 **Variables**
 
@@ -129,7 +130,7 @@ The extension is appended automatically unless the format uses `{ext}`. Names ar
 | Video | `resolution`, `source`, `vcodec`, `acodec`, `hdr`, `edition`, `group` |
 | TV | `show`, `year`, `season`, `episode`, `episode_end`, `absolute`, `air_date`, `episode_title`, `tmdb_id`, `episode_air_date` |
 | Movie | `title`, `year`, `part`, `tmdb_id` |
-| Books | `title`, `author`, `series`, `series_index`, `year`, `isbn`, `asin`, `narrator`, `language` |
+| Books | `title`, `author`, `series`, `series_index`, `year`, `isbn`, `asin`, `narrator`, `language`, `part`, `parts` |
 | Generic | regex captures `{1}`, `{2}`, ... and named groups `(?P<name>...)` |
 
 Example: a Plex-style movie folder with the TMDB id: `{title} ({year}) \{tmdb-{tmdb_id}\}/{title} ({year})`.
