@@ -171,6 +171,35 @@ fn route(req: &mut Request, engine: &Shared) -> Reply {
                 None => Reply::html(404, pages::not_found()),
             }
         }
+        (Method::Get | Method::Head, ["add"]) => {
+            let q = parse_form(query);
+            let e = lock(engine);
+            add_page(&e, field(&q, "dir"), None)
+        }
+        (Method::Post, ["add"]) => {
+            if !same_origin(req) {
+                return Reply::text(403, "cross-site request refused");
+            }
+            let form = match read_form(req) {
+                Ok(f) => f,
+                Err(r) => return r,
+            };
+            let path = field(&form, "path").map(str::trim).unwrap_or_default();
+            let kind = field(&form, "kind").and_then(|k| k.parse().ok());
+            let mut e = lock(engine);
+            if path.is_empty() {
+                return add_page(&e, None, Some("Enter the path of a file or folder."));
+            }
+            match e.add_manual(std::path::Path::new(path), kind) {
+                Ok(id) => Reply::redirect(format!("/item/{id}")),
+                Err(err) => {
+                    let parent = std::path::Path::new(path)
+                        .parent()
+                        .map(|p| p.display().to_string());
+                    add_page(&e, parent.as_deref(), Some(&format!("{err:#}")))
+                }
+            }
+        }
         (Method::Post, ["item", id, action]) => {
             if !same_origin(req) {
                 return Reply::text(403, "cross-site request refused");
@@ -178,21 +207,97 @@ fn route(req: &mut Request, engine: &Shared) -> Reply {
             let Ok(id) = id.parse::<u64>() else {
                 return Reply::html(404, pages::not_found());
             };
-            let mut body = String::new();
-            if req
-                .as_reader()
-                .take(MAX_BODY)
-                .read_to_string(&mut body)
-                .is_err()
-            {
-                return Reply::text(400, "unreadable request body");
-            }
-            let form = parse_form(&body);
+            let form = match read_form(req) {
+                Ok(f) => f,
+                Err(r) => return r,
+            };
             post(engine, id, action, &form)
         }
         (Method::Get | Method::Head, _) | (Method::Post, _) => Reply::html(404, pages::not_found()),
         _ => Reply::text(405, "method not allowed"),
     }
+}
+
+fn read_form(req: &mut Request) -> Result<Vec<(String, String)>, Reply> {
+    let mut body = String::new();
+    if req
+        .as_reader()
+        .take(MAX_BODY)
+        .read_to_string(&mut body)
+        .is_err()
+    {
+        return Err(Reply::text(400, "unreadable request body"));
+    }
+    Ok(parse_form(&body))
+}
+
+/// `GET /add`: the watch folders, or one folder inside a watch input (`dir`). Paths outside
+/// the watch inputs are never listed.
+fn add_page(e: &Engine, dir: Option<&str>, error: Option<&str>) -> Reply {
+    use std::path::{Component, PathBuf};
+    let watches: Vec<(PathBuf, PathBuf, crate::config::Kind)> = e
+        .watch_folders()
+        .map(|(i, o, k)| (i.to_path_buf(), o.to_path_buf(), k))
+        .collect();
+    let dir = dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .and_then(|d| std::path::absolute(d).ok())
+        .filter(|d| !d.components().any(|c| matches!(c, Component::ParentDir)))
+        .and_then(|d| {
+            let input = watches
+                .iter()
+                .filter(|(i, _, _)| d.starts_with(i))
+                .max_by_key(|(i, _, _)| i.components().count())?
+                .0
+                .clone();
+            std::fs::symlink_metadata(&d)
+                .ok()
+                .filter(|m| m.is_dir())
+                .map(|_| (d, input))
+        });
+    let mut entries = Vec::new();
+    if let Some((d, _)) = &dir
+        && let Ok(rd) = std::fs::read_dir(d)
+    {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let Ok(t) = ent.file_type() else { continue };
+            if name.starts_with('.') || !(t.is_dir() || t.is_file()) {
+                continue;
+            }
+            let status = if t.is_file() {
+                file_status(e, &p)
+            } else {
+                None
+            };
+            entries.push(pages::Entry {
+                path: p,
+                name,
+                dir: t.is_dir(),
+                status,
+            });
+        }
+        entries.sort_by(|a, b| (!a.dir, &a.name).cmp(&(!b.dir, &b.name)));
+    }
+    let status = if error.is_some() { 422 } else { 200 };
+    let dir = dir.as_ref().map(|(d, i)| (d.as_path(), i.as_path()));
+    Reply::html(status, pages::add(&watches, dir, &entries, error))
+}
+
+fn file_status(e: &Engine, p: &std::path::Path) -> Option<String> {
+    let fp = crate::journal::fingerprint(p)?;
+    if let Some(prev) = e.journal.already_processed(p, fp) {
+        return Some(format!("placed at {}", prev.dst.display()));
+    }
+    if let Some(item) = e.review.held(p, fp) {
+        return Some(format!("waiting for review: {}", item.reason));
+    }
+    if e.review.is_dismissed(p, fp) {
+        return Some("dismissed".into());
+    }
+    None
 }
 
 fn fix_from(form: &[(String, String)], default_kind: crate::config::Kind) -> Fix {
@@ -324,6 +429,9 @@ fn post(engine: &Shared, id: u64, action: &str, form: &[(String, String)]) -> Re
             Err(err) => back(&format!("{name}: {err:#}")),
         },
         "dismiss" => match e.dismiss(id) {
+            Ok(()) if item.reason == crate::review::HoldReason::Manual => {
+                back(&format!("Cancelled {name}"))
+            }
             Ok(()) => back(&format!("Dismissed {name}")),
             Err(err) => back(&format!("{name}: {err:#}")),
         },

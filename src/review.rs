@@ -48,6 +48,8 @@ pub enum HoldReason {
     Render(String),
     /// The file action failed.
     Action(String),
+    /// Added by hand (manual import): the user supplies the metadata.
+    Manual,
 }
 
 impl HoldReason {
@@ -65,6 +67,7 @@ impl std::fmt::Display for HoldReason {
             Self::LookupFailed(e) => write!(f, "metadata lookup failed: {e}"),
             Self::Render(e) => write!(f, "cannot build the name: {e}"),
             Self::Action(e) => write!(f, "action failed: {e}"),
+            Self::Manual => f.write_str("added by hand"),
         }
     }
 }
@@ -165,7 +168,7 @@ impl ReviewQueue {
     }
 
     /// Add an item (its `id` and `ts` are assigned here) and return its id. Earlier items
-    /// for any of the same files are replaced.
+    /// for any of the same files are replaced, and the files are no longer dismissed.
     pub fn add(&mut self, mut item: ReviewItem) -> Result<u64> {
         self.state.next_id = self.state.next_id.max(1);
         item.id = self.state.next_id;
@@ -175,6 +178,9 @@ impl ReviewQueue {
         self.state
             .items
             .retain(|i| !i.files.iter().any(|f| paths.contains(&f.path.as_path())));
+        self.state
+            .dismissed
+            .retain(|d| !paths.contains(&d.path.as_path()));
         let id = item.id;
         self.state.items.push(item);
         self.save()?;
@@ -189,6 +195,20 @@ impl ReviewQueue {
         let item = self.state.items.remove(pos);
         self.save()?;
         Ok(Some(item))
+    }
+
+    /// Remove every item that holds any of `files` (they were placed some other way).
+    pub fn release(&mut self, files: &[HeldFile]) -> Result<()> {
+        let before = self.state.items.len();
+        self.state.items.retain(|i| {
+            !i.files
+                .iter()
+                .any(|f| files.iter().any(|g| g.path == f.path))
+        });
+        if self.state.items.len() != before {
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// The item holding this exact source (same path, size and mtime).

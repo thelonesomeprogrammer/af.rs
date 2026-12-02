@@ -604,6 +604,10 @@ impl Engine {
     /// Work out where a held item would go with the user's corrections. Touches nothing.
     pub fn preview(&self, id: u64, fix: &Fix) -> Result<Plan> {
         let item = self.review.get(id).context("no such review item")?;
+        self.preview_item(item, fix)
+    }
+
+    fn preview_item(&self, item: &ReviewItem, fix: &Fix) -> Result<Plan> {
         let widx = self.item_watch(item)?;
         let output = &self.watches[widx].output;
 
@@ -691,11 +695,26 @@ impl Engine {
     }
 
     /// Place a held item with the user's corrections. The item leaves the queue once its
-    /// main file (or every file of an audiobook folder) has been placed.
+    /// main file (or every file of a folder) has been placed.
     pub fn apply(&mut self, id: u64, fix: &Fix) -> Result<Vec<Event>> {
-        let plan = self.preview(id, fix)?;
         let item = self.review.get(id).context("no such review item")?.clone();
-        let widx = self.item_watch(&item)?;
+        let plan = self.preview_item(&item, fix)?;
+        let (events, done) = self.place_plan(&item, &plan, fix.kind)?;
+        if done {
+            self.review.remove(id)?;
+        }
+        Ok(events)
+    }
+
+    /// Carry out a [`Plan`] for `item`. Returns the events and whether everything that
+    /// matters was placed.
+    fn place_plan(
+        &mut self,
+        item: &ReviewItem,
+        plan: &Plan,
+        kind: Kind,
+    ) -> Result<(Vec<Event>, bool)> {
+        let widx = self.item_watch(item)?;
         for f in &item.files {
             if journal::fingerprint(&f.path) != Some((f.size, f.mtime_ns)) {
                 bail!(
@@ -705,19 +724,14 @@ impl Engine {
             }
         }
         let events = if item.book_dir {
-            let files: Vec<_> = item
-                .files
-                .iter()
-                .map(|f| (f.path.clone(), (f.size, f.mtime_ns)))
-                .collect();
             let mut events = Vec::new();
             let mut batch = None;
-            for ((src, fp), (_, dst)) in files.iter().zip(&plan.moves) {
+            for (f, (_, dst)) in item.files.iter().zip(&plan.moves) {
                 let result = self
-                    .place(widx, src, dst, *fp, &mut batch)
+                    .place(widx, &f.path, dst, (f.size, f.mtime_ns), &mut batch)
                     .unwrap_or_else(|e| EventResult::Error(format!("{e:#}")));
                 events.push(Event {
-                    src: src.clone(),
+                    src: f.path.clone(),
                     result,
                 });
             }
@@ -730,7 +744,7 @@ impl Engine {
                 &f.path,
                 &plan.moves[0].1,
                 (f.size, f.mtime_ns),
-                fix.kind,
+                kind,
                 &mut extra,
             )?;
             let mut events = vec![Event {
@@ -755,10 +769,121 @@ impl Engine {
         } else {
             main_done(&events[0])
         };
-        if done {
-            self.review.remove(id)?;
+        Ok((events, done))
+    }
+
+    // ----- Manual import: any file or folder, with the user's own metadata -----
+
+    /// Build a review item for a file or folder the user wants to import by hand. The path
+    /// must be inside a configured watch input. A folder moves as one unit, keeping the
+    /// relative paths of its files. The variables are prefilled from the file name and the
+    /// embedded tags (no online lookup); `kind` overrides the detected kind.
+    pub fn manual_item(&self, path: &Path, kind: Option<Kind>) -> Result<ReviewItem> {
+        use std::path::Component;
+        let abs = std::path::absolute(path)?;
+        if abs.components().any(|c| matches!(c, Component::ParentDir)) {
+            bail!("{}: `..` is not allowed", path.display());
         }
-        Ok(events)
+        let widx = self.watch_for(&abs).with_context(|| {
+            format!("{} is not inside any configured watch input", abs.display())
+        })?;
+        let w = &self.watches[widx];
+        if abs == w.input {
+            bail!("pick a file or folder inside the watch input, not the input itself");
+        }
+        let meta =
+            fs::symlink_metadata(&abs).with_context(|| format!("cannot read {}", abs.display()))?;
+
+        let (files, book_dir, mut detected, mut vars) = if meta.is_file() {
+            let rel = abs.strip_prefix(&w.input).unwrap_or(&abs);
+            let (k, vars) = match identify::identify(w.cfg.kind, &abs, rel, w.pattern.as_ref()) {
+                Ident::Matched { kind, vars, .. } => (kind, vars),
+                Ident::Ignored(_) | Ident::Unidentified(_) => (
+                    identify::fallback_kind(w.cfg.kind, &abs),
+                    identify::base_vars(&abs),
+                ),
+            };
+            (vec![abs.clone()], false, k, vars)
+        } else if meta.is_dir() {
+            let mut files = Vec::new();
+            collect_files(&abs, &mut files);
+            files.retain(|f| !is_partial(f));
+            files.sort();
+            let rel = abs.strip_prefix(&w.input).unwrap_or(&abs);
+            let audio = files
+                .iter()
+                .find(|f| classify(f) == FileClass::Audio)
+                .cloned();
+            let (k, vars) = match audio.map(|a| identify::identify_audiobook_dir(&abs, rel, &a)) {
+                Some(Ident::Matched { vars, .. }) => (Kind::Audiobook, vars),
+                Some(_) => (Kind::Audiobook, Vars::new()),
+                None => (identify::fallback_kind(w.cfg.kind, &abs), Vars::new()),
+            };
+            (files, true, k, vars)
+        } else {
+            bail!("{} is not a regular file or folder", abs.display());
+        };
+        if book_dir && let Some(n) = abs.file_name().and_then(|n| n.to_str()) {
+            vars.entry("original_name".into())
+                .or_insert_with(|| n.into());
+        }
+        if detected == Kind::Auto {
+            detected = Kind::Generic;
+        }
+
+        let mut held = Vec::new();
+        let mut placed = None;
+        for f in files {
+            let fp =
+                journal::fingerprint(&f).with_context(|| format!("cannot stat {}", f.display()))?;
+            match self.journal.already_processed(&f, fp) {
+                Some(prev) => placed = Some(prev.dst.clone()),
+                None => held.push(HeldFile::new(&f, fp)),
+            }
+        }
+        if held.is_empty() {
+            match placed {
+                Some(dst) => bail!(
+                    "{} was already placed at {}; run `afrs undo` first to place it again",
+                    abs.display(),
+                    dst.display()
+                ),
+                None => bail!("{} holds no files", abs.display()),
+            }
+        }
+        Ok(ReviewItem {
+            id: 0,
+            ts: 0,
+            watch_input: w.input.clone(),
+            unit: abs,
+            files: held,
+            book_dir,
+            kind: kind.filter(|k| *k != Kind::Auto).unwrap_or(detected),
+            vars,
+            reason: HoldReason::Manual,
+            proposed: None,
+        })
+    }
+
+    /// Add a file or folder to the review queue so the user can fill in its metadata in the
+    /// web UI. While it waits there, automatic processing leaves it alone.
+    pub fn add_manual(&mut self, path: &Path, kind: Option<Kind>) -> Result<u64> {
+        let item = self.manual_item(path, kind)?;
+        tracing::info!("{}: added for manual import", item.unit.display());
+        self.review.add(item)
+    }
+
+    /// Import a file or folder in one step with the user's own metadata (`afrs import`).
+    /// The prefilled variables are not used: pass every variable the format needs in `fix`.
+    pub fn import(&mut self, path: &Path, fix: &Fix) -> Result<(Plan, Vec<Event>)> {
+        let item = self.manual_item(path, Some(fix.kind))?;
+        let plan = self.preview_item(&item, fix)?;
+        let (events, done) = self.place_plan(&item, &plan, fix.kind)?;
+        if done {
+            // It may have been waiting in the review queue.
+            self.review.release(&item.files)?;
+        }
+        Ok((plan, events))
     }
 
     /// Forget a held item and run automatic identification on it again.
@@ -770,10 +895,23 @@ impl Engine {
         self.run_paths(std::slice::from_ref(&item.unit))
     }
 
-    /// Leave a held item's files alone for good (until they change).
+    /// Leave a held item's files alone for good (until they change). An item added by hand
+    /// is simply removed, and its files go back to automatic processing.
     pub fn dismiss(&mut self, id: u64) -> Result<()> {
-        self.review.dismiss(id)?.context("no such review item")?;
+        let item = self.review.get(id).context("no such review item")?;
+        if item.reason == HoldReason::Manual {
+            self.review.remove(id)?;
+        } else {
+            self.review.dismiss(id)?;
+        }
         Ok(())
+    }
+
+    /// The watches as `(input, output, kind)`.
+    pub fn watch_folders(&self) -> impl Iterator<Item = (&Path, &Path, Kind)> {
+        self.watches
+            .iter()
+            .map(|w| (w.input.as_path(), w.output.as_path(), w.cfg.kind))
     }
 
     /// Output folder of the watch a review item belongs to.
@@ -784,7 +922,7 @@ impl Engine {
     }
 }
 
-/// The user's corrections for a held item.
+/// The user's corrections for a held item, or the metadata of a manual import.
 #[derive(Debug, Clone, Default)]
 pub struct Fix {
     pub kind: Kind,
