@@ -255,7 +255,8 @@ fn run(cli: Cli) -> Result<()> {
         Command::Undo { last } => {
             let cfg = load_config(&cli)?;
             let exec = afrs::action::Executor::new(cfg.general.fallback_copy);
-            let mut journal = afrs::journal::Journal::open(&cfg.general.journal, true)?;
+            let store = std::sync::Arc::new(afrs::store::Store::for_config(&cfg.general, true)?);
+            let mut journal = afrs::journal::Journal::open(store, true)?;
             let undone = journal.undo(*last, &exec)?;
             if undone.is_empty() {
                 println!("nothing to undo");

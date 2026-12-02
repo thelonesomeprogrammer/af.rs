@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::path::Path;
 
 use afrs::config::{Config, Kind};
 use afrs::pipeline::{Engine, EventResult, Fix};
@@ -46,7 +45,7 @@ fn unidentified_file_is_held_then_fixed_and_undoable() {
     let item = e.review.items()[0].clone();
     assert!(matches!(item.reason, HoldReason::Unidentified(_)));
     assert_eq!(item.kind, Kind::Tv);
-    assert!(s.root().join("config/review.json").exists());
+    assert!(s.database().exists());
 
     // A rescan neither duplicates nor places it; the queue survives a restart.
     drop(e);
@@ -295,5 +294,6 @@ async fn metadata_no_match_is_held_and_lookup_failure_heals() {
         "{:?}",
         s.library()
     );
-    assert!(Path::new(&s.root().join("config/journal.jsonl")).exists());
+    assert!(!e.journal.entries().is_empty());
+    assert!(s.database().exists());
 }

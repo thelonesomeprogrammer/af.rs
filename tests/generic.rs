@@ -38,10 +38,7 @@ fn dry_run_changes_nothing() {
     );
     assert!(out.contains("library/2023/12/INVOICE_2023-12.pdf"), "{out}");
     assert!(!s.output().exists());
-    assert!(
-        !s.journal().exists(),
-        "a dry run must not create the journal"
-    );
+    assert_eq!(s.journal_len(), 0, "a dry run must not write the journal");
 }
 
 #[test]
@@ -62,13 +59,7 @@ fn hardlink_run_rerun_and_undo() {
         std::fs::metadata(&src).unwrap().ino(),
         std::fs::metadata(&dst).unwrap().ino()
     );
-    assert_eq!(
-        std::fs::read_to_string(s.journal())
-            .unwrap()
-            .lines()
-            .count(),
-        2
-    );
+    assert_eq!(s.journal_len(), 2);
     assert!(stderr(&o).contains("2 done"), "{}", stderr(&o));
 
     // A second run is a no-op.
@@ -79,13 +70,7 @@ fn hardlink_run_rerun_and_undo() {
         "{}",
         stderr(&o)
     );
-    assert_eq!(
-        std::fs::read_to_string(s.journal())
-            .unwrap()
-            .lines()
-            .count(),
-        2
-    );
+    assert_eq!(s.journal_len(), 2);
 
     // Undo reverts the most recent batch, then the rest.
     let o = s.afrs(&["undo"]);

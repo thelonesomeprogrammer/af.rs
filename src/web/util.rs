@@ -1,21 +1,5 @@
-//! Small HTTP helpers, kept here to avoid dependencies: HTML escaping, form decoding,
-//! basic-auth decoding.
-
-/// Escape text for HTML element content and quoted attribute values.
-pub fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
+//! Small HTTP helpers: form decoding (repeated keys kept in order), basic-auth decoding,
+//! paging. HTML escaping is done by Maud.
 
 fn hex(b: u8) -> Option<u8> {
     match b {
@@ -187,14 +171,6 @@ pub fn ago(ts: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn escapes() {
-        assert_eq!(
-            esc("<a href=\"x\">&'"),
-            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
-        );
-    }
 
     #[test]
     fn decodes_forms() {

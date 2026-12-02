@@ -7,12 +7,15 @@ inotify = true            # set to false on NFS/SMB shares and rely on scanning
 action = "hardlink"       # hardlink | move | copy | symlink | test
 conflict = "skip"         # skip | overwrite | rename_suffix | replace_if_larger
 fallback_copy = true      # copy when hardlinking across filesystems is impossible
+# database = "/config/afrs.db"  # SurrealDB folder: journal, review queue and caches.
+#                               # Default: afrs.db next to `journal`.
+# Files of older versions, imported into the database once and renamed to *.imported:
 journal = "/config/journal.jsonl"
 cache_dir = "/config/cache"
 # uncertain = "hold"      # hold | place: what to do when a file cannot be identified with
 #                         # confidence. Default: hold if the web UI is on, otherwise place
 #                         # it under the name parsed from the file.
-review_file = "/config/review.json"
+review_file = "/config/review.json"   # (legacy, imported once)
 
 [web]
 # The review UI: lists held files and lets you fix them. Off unless `listen` is set.

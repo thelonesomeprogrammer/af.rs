@@ -11,8 +11,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::store::{self, Store};
 
 use crate::meta::embedded::{self, find_asin};
 use crate::parse::common::re;
@@ -76,7 +80,8 @@ pub fn looks_like_audiobook(rel: &Path, audio: &[PathBuf]) -> bool {
     }
 
     // The rest reads the files: cache it, since music stays in the input and is seen on
-    // every scan.
+    // every scan. In memory first, then in the database so a restart does not re-read every
+    // music folder.
     static CACHE: Mutex<Option<HashMap<PathBuf, (Stamp, bool)>>> = Mutex::new(None);
     let stamp = stamp(audio);
     if let Some((s, v)) = CACHE.lock().unwrap().as_ref().and_then(|c| c.get(first))
@@ -84,7 +89,24 @@ pub fn looks_like_audiobook(rel: &Path, audio: &[PathBuf]) -> bool {
     {
         return *v;
     }
-    let verdict = read_signals(audio);
+    let key = first.to_string_lossy();
+    let db = scan_store();
+    let stored = db
+        .as_ref()
+        .and_then(|db| db.get::<ScanEntry>(store::SCAN_CACHE, &key).ok().flatten())
+        .filter(|e| e.stamp == stamp);
+    let verdict = match stored {
+        Some(e) => e.verdict,
+        None => {
+            let verdict = read_signals(audio);
+            if let Some(db) = &db
+                && let Err(e) = db.put(store::SCAN_CACHE, &key, 0, &ScanEntry { stamp, verdict })
+            {
+                tracing::warn!("cannot write scan cache: {e:#}");
+            }
+            verdict
+        }
+    };
     let mut cache = CACHE.lock().unwrap();
     let cache = cache.get_or_insert_with(HashMap::new);
     if cache.len() > 10_000 {
@@ -92,6 +114,25 @@ pub fn looks_like_audiobook(rel: &Path, audio: &[PathBuf]) -> bool {
     }
     cache.insert(first.clone(), (stamp, verdict));
     verdict
+}
+
+#[derive(Serialize, Deserialize)]
+struct ScanEntry {
+    stamp: Stamp,
+    verdict: bool,
+}
+
+/// The database used for the persistent scan cache. Held weakly, so the engine that owns
+/// the store decides when it closes.
+static SCAN_STORE: RwLock<Option<Weak<Store>>> = RwLock::new(None);
+
+/// Use `store` for the persistent audiobook scan cache (set by [`crate::pipeline::Engine`]).
+pub fn set_scan_store(store: &Arc<Store>) {
+    *SCAN_STORE.write().unwrap() = Some(Arc::downgrade(store));
+}
+
+fn scan_store() -> Option<Arc<Store>> {
+    SCAN_STORE.read().unwrap().as_ref()?.upgrade()
 }
 
 /// Number of files, total size and newest modification time.

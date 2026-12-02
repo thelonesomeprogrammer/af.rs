@@ -1,17 +1,21 @@
-//! Review queue (`/config/review.json`): units that could not be identified with confidence
-//! and wait for a human in the web UI, plus files the user dismissed.
-//!
-//! The queue is small and rewritten atomically (temp file + rename) on every change.
+//! Review queue: units that could not be identified with confidence and wait for a human in
+//! the web UI, plus files the user dismissed. Stored in the `review_item` and `dismissed`
+//! tables of the database ([`crate::store`]); older versions used `/config/review.json`, which
+//! [`import_legacy`] reads once.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Kind;
+use crate::store::{self, Op, Store};
 use crate::template::Vars;
+
+const NEXT_ID: &str = "review_id";
 
 /// A source file and its fingerprint when it was held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +113,7 @@ struct State {
 
 #[derive(Debug, Default)]
 pub struct ReviewQueue {
-    path: Option<PathBuf>,
+    store: Option<Arc<Store>>,
     writable: bool,
     state: State,
 }
@@ -121,41 +125,81 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Import a legacy `review.json` into the store (one-time). Returns the number of items.
+pub(crate) fn import_legacy(store: &Store, path: &Path) -> Result<usize> {
+    let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let state: State = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid review file {}", path.display()))?;
+    let mut ops = Vec::new();
+    for it in &state.items {
+        ops.push(Op::put(
+            store::REVIEW,
+            &it.id.to_string(),
+            it.id as i64,
+            it,
+        )?);
+    }
+    for d in &state.dismissed {
+        ops.push(Op::put(store::DISMISSED, &path_key(&d.path), 0, d)?);
+    }
+    let next = state
+        .items
+        .iter()
+        .map(|i| i.id + 1)
+        .fold(state.next_id, u64::max);
+    ops.push(Op::counter(NEXT_ID, next.max(store.counter(NEXT_ID)?)));
+    store.write(ops)?;
+    Ok(state.items.len())
+}
+
+fn path_key(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
 impl ReviewQueue {
     /// A queue kept in memory only (dry runs, tests).
     pub fn in_memory() -> Self {
         Self::default()
     }
 
-    /// Load the queue at `path` (missing = empty). With `writable`, changes are saved there.
-    pub fn open(path: &Path, writable: bool) -> Result<Self> {
-        let state = match fs::read(path) {
-            Ok(b) => serde_json::from_slice(&b)
-                .with_context(|| format!("invalid review file {}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
-            Err(e) => {
-                return Err(e).with_context(|| format!("cannot read {}", path.display()));
-            }
+    /// Load the queue from `store`. With `writable`, changes are saved there.
+    pub fn open(store: Arc<Store>, writable: bool) -> Result<Self> {
+        let state = State {
+            next_id: store.counter(NEXT_ID)?,
+            items: store.all(store::REVIEW)?,
+            dismissed: store.all(store::DISMISSED)?,
         };
         Ok(Self {
-            path: Some(path.to_path_buf()),
+            store: Some(store),
             writable,
             state,
         })
     }
 
-    fn save(&self) -> Result<()> {
-        let Some(p) = self.path.as_ref().filter(|_| self.writable) else {
-            return Ok(());
-        };
-        if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    /// Save `ops` in one transaction (nothing in memory-only or read-only queues).
+    fn commit(&self, ops: Vec<Op>) -> Result<()> {
+        match self.store.as_deref().filter(|_| self.writable) {
+            Some(s) => s.write(ops),
+            None => Ok(()),
         }
-        let tmp = p.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&self.state)?)
-            .with_context(|| format!("cannot write {}", tmp.display()))?;
-        fs::rename(&tmp, p).with_context(|| format!("cannot write {}", p.display()))?;
-        Ok(())
+    }
+
+    /// Take the items matching `pred` out of memory; returns the deletes to save.
+    fn take_where(&mut self, pred: impl Fn(&ReviewItem) -> bool) -> Vec<Op> {
+        let mut ops = Vec::new();
+        self.state.items.retain(|i| {
+            let gone = pred(i);
+            if gone {
+                ops.push(Op::delete(store::REVIEW, &i.id.to_string()));
+            }
+            !gone
+        });
+        ops
+    }
+
+    fn remove_where(&mut self, pred: impl Fn(&ReviewItem) -> bool) -> Result<()> {
+        let ops = self.take_where(pred);
+        self.commit(ops)
     }
 
     /// Items waiting for review, oldest first.
@@ -174,16 +218,25 @@ impl ReviewQueue {
         item.id = self.state.next_id;
         item.ts = now();
         self.state.next_id += 1;
-        let paths: Vec<&Path> = item.files.iter().map(|f| f.path.as_path()).collect();
-        self.state
-            .items
-            .retain(|i| !i.files.iter().any(|f| paths.contains(&f.path.as_path())));
-        self.state
-            .dismissed
-            .retain(|d| !paths.contains(&d.path.as_path()));
+        let paths: Vec<PathBuf> = item.files.iter().map(|f| f.path.clone()).collect();
+        let mut ops = self.take_where(|i| i.files.iter().any(|f| paths.contains(&f.path)));
+        self.state.dismissed.retain(|d| {
+            let undismiss = paths.contains(&d.path);
+            if undismiss {
+                ops.push(Op::delete(store::DISMISSED, &path_key(&d.path)));
+            }
+            !undismiss
+        });
+        ops.push(Op::put(
+            store::REVIEW,
+            &item.id.to_string(),
+            item.id as i64,
+            &item,
+        )?);
+        ops.push(Op::counter(NEXT_ID, self.state.next_id));
+        self.commit(ops)?;
         let id = item.id;
         self.state.items.push(item);
-        self.save()?;
         Ok(id)
     }
 
@@ -193,22 +246,17 @@ impl ReviewQueue {
             return Ok(None);
         };
         let item = self.state.items.remove(pos);
-        self.save()?;
+        self.commit(vec![Op::delete(store::REVIEW, &id.to_string())])?;
         Ok(Some(item))
     }
 
     /// Remove every item that holds any of `files` (they were placed some other way).
     pub fn release(&mut self, files: &[HeldFile]) -> Result<()> {
-        let before = self.state.items.len();
-        self.state.items.retain(|i| {
-            !i.files
+        self.remove_where(|i| {
+            i.files
                 .iter()
                 .any(|f| files.iter().any(|g| g.path == f.path))
-        });
-        if self.state.items.len() != before {
-            self.save()?;
-        }
-        Ok(())
+        })
     }
 
     /// The item holding this exact source (same path, size and mtime).
@@ -221,14 +269,7 @@ impl ReviewQueue {
 
     /// Drop items that hold an older version of `src` (the file changed since it was held).
     pub fn forget_stale(&mut self, src: &Path, fp: (u64, u64)) -> Result<()> {
-        let before = self.state.items.len();
-        self.state
-            .items
-            .retain(|i| !i.files.iter().any(|f| f.path == src && !f.is(src, fp)));
-        if self.state.items.len() != before {
-            self.save()?;
-        }
-        Ok(())
+        self.remove_where(|i| i.files.iter().any(|f| f.path == src && !f.is(src, fp)))
     }
 
     /// Did the user dismiss this exact source?
@@ -242,11 +283,16 @@ impl ReviewQueue {
             return Ok(None);
         };
         let item = self.state.items.remove(pos);
+        let mut ops = vec![Op::delete(store::REVIEW, &id.to_string())];
+        // Keyed by path, so this replaces an older fingerprint of the same file.
+        for f in &item.files {
+            ops.push(Op::put(store::DISMISSED, &path_key(&f.path), 0, f)?);
+        }
+        self.commit(ops)?;
         self.state
             .dismissed
             .retain(|d| !item.files.iter().any(|f| f.path == d.path));
         self.state.dismissed.extend(item.files.iter().cloned());
-        self.save()?;
         Ok(Some(item))
     }
 }
@@ -273,18 +319,47 @@ mod tests {
     #[test]
     fn persists_and_replaces() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("review.json");
-        let mut q = ReviewQueue::open(&p, true).unwrap();
+        let p = dir.path().join("afrs.db");
+        let store = Arc::new(Store::open(&p).unwrap());
+        let mut q = ReviewQueue::open(store.clone(), true).unwrap();
         let a = q.add(item("/in/a.mkv")).unwrap();
         let b = q.add(item("/in/a.mkv")).unwrap();
         assert_ne!(a, b);
         assert_eq!(q.items().len(), 1);
         q.add(item("/in/b.mkv")).unwrap();
+        drop((q, store));
 
-        let q = ReviewQueue::open(&p, true).unwrap();
+        let store = Arc::new(Store::open(&p).unwrap());
+        let mut q = ReviewQueue::open(store.clone(), true).unwrap();
         assert_eq!(q.items().len(), 2);
         assert!(q.held(Path::new("/in/a.mkv"), (1, 2)).is_some());
         assert!(q.held(Path::new("/in/a.mkv"), (1, 3)).is_none());
+        let c = q.add(item("/in/c.mkv")).unwrap();
+        assert!(c > b, "ids keep counting after a restart");
+        q.dismiss(c).unwrap();
+        let q = ReviewQueue::open(store, true).unwrap();
+        assert_eq!(q.items().len(), 2);
+        assert!(q.is_dismissed(Path::new("/in/c.mkv"), (1, 2)));
+    }
+
+    #[test]
+    fn legacy_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("review.json");
+        let mut it = item("/in/a.mkv");
+        it.id = 9;
+        let state = State {
+            next_id: 10,
+            items: vec![it],
+            dismissed: vec![HeldFile::new(Path::new("/in/d.mkv"), (3, 4))],
+        };
+        fs::write(&p, serde_json::to_vec(&state).unwrap()).unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        assert_eq!(import_legacy(&store, &p).unwrap(), 1);
+        let mut q = ReviewQueue::open(store, true).unwrap();
+        assert_eq!(q.items()[0].id, 9);
+        assert!(q.is_dismissed(Path::new("/in/d.mkv"), (3, 4)));
+        assert_eq!(q.add(item("/in/b.mkv")).unwrap(), 10);
     }
 
     #[test]

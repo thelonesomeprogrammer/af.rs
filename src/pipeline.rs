@@ -15,6 +15,7 @@ use crate::identify::{self, Ident};
 use crate::journal::{self, Journal};
 use crate::meta::{Lookup, Metadata};
 use crate::review::{HeldFile, HoldReason, ReviewItem, ReviewQueue};
+use crate::store::Store;
 use crate::template::{Template, Vars};
 
 /// Extensions written by download clients while a file is incomplete.
@@ -93,6 +94,8 @@ pub struct Engine {
     pub review: ReviewQueue,
     meta: Metadata,
     action_override: Option<Action>,
+    /// The database behind the journal, review queue and caches (`None` in some tests).
+    pub store: Option<std::sync::Arc<Store>>,
 }
 
 impl Engine {
@@ -100,9 +103,11 @@ impl Engine {
     /// replaces every watch's action; `Some(Action::Test)` opens the journal read-only.
     pub fn new(cfg: Config, action_override: Option<Action>) -> Result<Self> {
         let writable = action_override != Some(Action::Test);
-        let journal = Journal::open(&cfg.general.journal, writable)?;
-        let review = ReviewQueue::open(&cfg.general.review_file, writable)?;
-        Self::with_parts(cfg, action_override, journal, review)
+        let store = std::sync::Arc::new(Store::for_config(&cfg.general, writable)?);
+        let journal = Journal::open(store.clone(), writable)?;
+        let review = ReviewQueue::open(store.clone(), writable)?;
+        crate::audiobook::set_scan_store(&store);
+        Self::build(cfg, action_override, journal, review, Some(store))
     }
 
     pub fn with_journal(
@@ -119,6 +124,16 @@ impl Engine {
         journal: Journal,
         review: ReviewQueue,
     ) -> Result<Self> {
+        Self::build(cfg, action_override, journal, review, None)
+    }
+
+    fn build(
+        cfg: Config,
+        action_override: Option<Action>,
+        journal: Journal,
+        review: ReviewQueue,
+        store: Option<std::sync::Arc<Store>>,
+    ) -> Result<Self> {
         let mut watches = Vec::new();
         for w in &cfg.watch {
             watches.push(WatchRt {
@@ -130,7 +145,7 @@ impl Engine {
             });
         }
         let exec = Executor::new(cfg.general.fallback_copy);
-        let meta = Metadata::from_config(&cfg);
+        let meta = Metadata::from_config(&cfg, store.clone());
         Ok(Self {
             cfg,
             watches,
@@ -139,6 +154,7 @@ impl Engine {
             review,
             meta,
             action_override,
+            store,
         })
     }
 

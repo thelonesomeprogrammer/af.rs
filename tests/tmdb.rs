@@ -54,7 +54,7 @@ async fn tv_episode_titles_and_cache() {
     s.file("game.of.thrones.s01e01.720p.hdtv.x264-ctu.mkv", b"1");
     s.file("Game.of.Thrones.S01E01E02.1080p.mkv", b"2");
 
-    // Two dry runs: the second one is answered from the on-disk cache (expect(1) above).
+    // Two dry runs: the second one is answered from the database cache (expect(1) above).
     for _ in 0..2 {
         let o = s.afrs(&["run", "--action", "test"]);
         assert_ok(&o);
@@ -70,12 +70,8 @@ async fn tv_episode_titles_and_cache() {
             "{out}"
         );
     }
-    assert!(
-        std::fs::read_dir(s.root().join("config/cache"))
-            .unwrap()
-            .count()
-            >= 2
-    );
+    let store = afrs::store::Store::open(&s.database()).unwrap();
+    assert!(store.count(afrs::store::HTTP_CACHE).unwrap() >= 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -171,13 +167,8 @@ async fn server_errors_fall_back_to_offline_names() {
             stderr(&o)
         );
         // Errors are not cached.
-        assert!(
-            !s.root().join("config/cache").exists()
-                || std::fs::read_dir(s.root().join("config/cache"))
-                    .unwrap()
-                    .count()
-                    == 0
-        );
+        let store = afrs::store::Store::open(&s.database()).unwrap();
+        assert_eq!(store.count(afrs::store::HTTP_CACHE).unwrap(), 0);
     }
 }
 

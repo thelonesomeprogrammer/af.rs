@@ -1,20 +1,22 @@
-//! Append-only operation journal (`/config/journal.jsonl`).
-//!
-//! The journal has one JSON object per line:
-//! * an operation: `{"id":1,"batch":1,"ts":...,"action":"hardlink","src":...,"dst":...,...}`
-//! * an undo marker: `{"undo":1}`
+//! Operation journal, stored in the `journal` table of the database ([`crate::store`]).
 //!
 //! The journal serves two purposes:
 //! * it remembers which sources were already handled, so a rescan does not process a file
 //!   twice, even with `conflict = "rename_suffix"`
-//! * it lets `afrs undo` revert whole batches. A batch is one main file plus its extras, or one
-//!   audiobook folder.
+//! * it lets `afrs undo` (or the History page) revert whole batches. A batch is one main file
+//!   plus its extras, or one audiobook folder.
+//!
+//! An undone operation is deleted from the table; the id counters live in the `counter` table
+//! so ids are never reused. Older versions kept the journal in `journal.jsonl` (one JSON
+//! object per line, with `{"undo":id}` markers); [`read_legacy`] reads that format for the
+//! one-time import.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -22,6 +24,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::Executor;
 use crate::config::{Action, Conflict};
+use crate::store::{self, Op, Store};
+
+const NEXT_ID: &str = "journal_id";
+const NEXT_BATCH: &str = "journal_batch";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -60,8 +66,9 @@ pub fn fingerprint(path: &Path) -> Option<(u64, u64)> {
 
 #[derive(Debug)]
 pub struct Journal {
-    path: Option<PathBuf>,
-    file: Option<File>,
+    /// Where changes are saved (`None`, or not `writable`: memory only).
+    store: Option<Arc<Store>>,
+    writable: bool,
     /// Active (not undone) operations, in order.
     ops: Vec<Entry>,
     by_src: HashMap<PathBuf, Vec<usize>>,
@@ -77,12 +84,60 @@ pub enum Undone {
     Missing(PathBuf),
 }
 
+/// Active entries of a legacy `journal.jsonl`, plus the next free id and batch.
+pub fn read_legacy(path: &Path) -> Result<(Vec<Entry>, u64, u64)> {
+    let f = File::open(path).with_context(|| format!("cannot read journal {}", path.display()))?;
+    let mut undone = std::collections::HashSet::new();
+    let mut ops = Vec::new();
+    for (n, line) in BufReader::new(f).lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Record>(&line) {
+            Ok(Record::Op(e)) => ops.push(e),
+            Ok(Record::Undo { undo }) => {
+                undone.insert(undo);
+            }
+            // A torn final line after a crash must not brick the service.
+            Err(e) => tracing::warn!(
+                "{}:{}: ignoring unreadable journal line: {e}",
+                path.display(),
+                n + 1
+            ),
+        }
+    }
+    let (mut next_id, mut next_batch) = (1, 1);
+    for e in &ops {
+        next_id = next_id.max(e.id + 1);
+        next_batch = next_batch.max(e.batch + 1);
+    }
+    ops.retain(|e| !undone.contains(&e.id));
+    Ok((ops, next_id, next_batch))
+}
+
+/// Write legacy entries into the store (one-time import).
+pub(crate) fn import_legacy(store: &Store, path: &Path) -> Result<usize> {
+    let (ops, next_id, next_batch) = read_legacy(path)?;
+    let mut w = ops
+        .iter()
+        .map(|e| Op::put(store::JOURNAL, &e.id.to_string(), e.id as i64, e))
+        .collect::<Result<Vec<_>>>()?;
+    w.push(Op::counter(NEXT_ID, next_id.max(store.counter(NEXT_ID)?)));
+    w.push(Op::counter(
+        NEXT_BATCH,
+        next_batch.max(store.counter(NEXT_BATCH)?),
+    ));
+    store.write(w)?;
+    Ok(ops.len())
+}
+
 impl Journal {
     /// A journal that keeps state in memory only (dry runs, tests).
     pub fn in_memory() -> Self {
         Self {
-            path: None,
-            file: None,
+            store: None,
+            writable: false,
             ops: Vec::new(),
             by_src: HashMap::new(),
             next_id: 1,
@@ -90,61 +145,20 @@ impl Journal {
         }
     }
 
-    /// Load the journal at `path`. With `writable`, the file and its directory are created and
-    /// opened for appending.
-    pub fn open(path: &Path, writable: bool) -> Result<Self> {
+    /// Load the journal from `store`. With `writable`, new operations and undos are saved there.
+    pub fn open(store: Arc<Store>, writable: bool) -> Result<Self> {
         let mut j = Self::in_memory();
-        j.path = Some(path.to_path_buf());
-        if path.exists() {
-            j.load(path)?;
-        }
-        if writable {
-            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                fs::create_dir_all(dir)
-                    .with_context(|| format!("cannot create {}", dir.display()))?;
-            }
-            j.file = Some(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .with_context(|| format!("cannot open journal {}", path.display()))?,
-            );
-        }
-        Ok(j)
-    }
-
-    fn load(&mut self, path: &Path) -> Result<()> {
-        let f =
-            File::open(path).with_context(|| format!("cannot read journal {}", path.display()))?;
-        let mut undone = std::collections::HashSet::new();
-        let mut ops = Vec::new();
-        for (n, line) in BufReader::new(f).lines().enumerate() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<Record>(&line) {
-                Ok(Record::Op(e)) => ops.push(e),
-                Ok(Record::Undo { undo }) => {
-                    undone.insert(undo);
-                }
-                // A torn final line after a crash must not brick the service.
-                Err(e) => tracing::warn!(
-                    "{}:{}: ignoring unreadable journal line: {e}",
-                    path.display(),
-                    n + 1
-                ),
-            }
-        }
+        let ops: Vec<Entry> = store.all(store::JOURNAL)?;
+        j.next_id = store.counter(NEXT_ID)?.max(1);
+        j.next_batch = store.counter(NEXT_BATCH)?.max(1);
         for e in ops {
-            self.next_id = self.next_id.max(e.id + 1);
-            self.next_batch = self.next_batch.max(e.batch + 1);
-            if !undone.contains(&e.id) {
-                self.push(e);
-            }
+            j.next_id = j.next_id.max(e.id + 1);
+            j.next_batch = j.next_batch.max(e.batch + 1);
+            j.push(e);
         }
-        Ok(())
+        j.store = Some(store);
+        j.writable = writable;
+        Ok(j)
     }
 
     fn push(&mut self, e: Entry) {
@@ -155,18 +169,27 @@ impl Journal {
         self.ops.push(e);
     }
 
-    fn append(&mut self, rec: &Record) -> Result<()> {
-        if let Some(f) = &mut self.file {
-            let mut line = serde_json::to_string(rec)?;
-            line.push('\n');
-            f.write_all(line.as_bytes())?;
-            f.flush()?;
+    fn save(&self) -> Option<&Store> {
+        self.store.as_deref().filter(|_| self.writable)
+    }
+
+    /// Persist a new operation (and the counters past it).
+    fn append(&self, e: &Entry) -> Result<()> {
+        if let Some(s) = self.save() {
+            s.write(vec![
+                Op::put(store::JOURNAL, &e.id.to_string(), e.id as i64, e)?,
+                Op::counter(NEXT_ID, self.next_id),
+                Op::counter(NEXT_BATCH, self.next_batch),
+            ])?;
         }
         Ok(())
     }
 
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+    fn append_undo(&self, id: u64) -> Result<()> {
+        if let Some(s) = self.save() {
+            s.delete(store::JOURNAL, &id.to_string())?;
+        }
+        Ok(())
     }
 
     /// Active operations, oldest first.
@@ -209,7 +232,7 @@ impl Journal {
             replaced,
         };
         self.next_id += 1;
-        self.append(&Record::Op(e.clone()))?;
+        self.append(&e)?;
         self.push(e);
         Ok(())
     }
@@ -232,26 +255,33 @@ impl Journal {
         let targets: Vec<u64> = batches.into_iter().rev().take(n).collect();
         let mut done = Vec::new();
         for batch in targets {
-            let ids: Vec<usize> = (0..self.ops.len())
-                .rev()
-                .filter(|&i| self.ops[i].batch == batch)
-                .collect();
-            for i in ids {
-                let e = self.ops[i].clone();
-                let r = undo_one(&e, exec)
-                    .with_context(|| format!("cannot undo {}", e.dst.display()))?;
-                if e.replaced {
-                    tracing::warn!(
-                        "{} had replaced an existing file; that file cannot be restored",
-                        e.dst.display()
-                    );
-                }
-                self.append(&Record::Undo { undo: e.id })?;
-                done.push(r);
-            }
-            self.ops.retain(|e| e.batch != batch);
-            self.reindex();
+            done.extend(self.undo_batch(batch, exec)?);
         }
+        Ok(done)
+    }
+
+    /// Revert one batch (its operations newest first). Unknown batches revert nothing.
+    pub fn undo_batch(&mut self, batch: u64, exec: &Executor) -> Result<Vec<Undone>> {
+        let ids: Vec<usize> = (0..self.ops.len())
+            .rev()
+            .filter(|&i| self.ops[i].batch == batch)
+            .collect();
+        let mut done = Vec::new();
+        for i in ids {
+            let e = self.ops[i].clone();
+            let r =
+                undo_one(&e, exec).with_context(|| format!("cannot undo {}", e.dst.display()))?;
+            if e.replaced {
+                tracing::warn!(
+                    "{} had replaced an existing file; that file cannot be restored",
+                    e.dst.display()
+                );
+            }
+            self.append_undo(e.id)?;
+            done.push(r);
+        }
+        self.ops.retain(|e| e.batch != batch);
+        self.reindex();
         Ok(done)
     }
 
@@ -320,10 +350,10 @@ mod tests {
         fs::write(&src, b"x").unwrap();
         fs::create_dir_all(dst.parent().unwrap()).unwrap();
         fs::hard_link(&src, &dst).unwrap();
-        let jp = d.path().join("cfg/journal.jsonl");
+        let db = d.path().join("cfg/afrs.db");
         let fp = fingerprint(&src).unwrap();
         {
-            let mut j = Journal::open(&jp, true).unwrap();
+            let mut j = Journal::open(Arc::new(Store::open(&db).unwrap()), true).unwrap();
             let b = j.begin_batch();
             j.record(
                 b,
@@ -336,9 +366,7 @@ mod tests {
             )
             .unwrap();
         }
-        let text = fs::read_to_string(&jp).unwrap();
-        assert_eq!(text.lines().count(), 1);
-        let j = Journal::open(&jp, false).unwrap();
+        let j = Journal::open(Arc::new(Store::open(&db).unwrap()), false).unwrap();
         assert_eq!(j.entries().len(), 1);
         assert!(j.already_processed(&src, fp).is_some());
         assert!(
@@ -349,12 +377,26 @@ mod tests {
     }
 
     #[test]
-    fn torn_lines_are_ignored() {
+    fn legacy_torn_lines_are_ignored() {
         let d = tempfile::tempdir().unwrap();
         let jp = d.path().join("j.jsonl");
-        fs::write(&jp, "{\"undo\":3}\n{\"id\":1,\"bat").unwrap();
-        let j = Journal::open(&jp, true).unwrap();
-        assert!(j.entries().is_empty());
+        let op = r#"{"id":4,"batch":2,"ts":0,"action":"copy","src":"/a","dst":"/b","root":"/","size":1,"mtime_ns":2}"#;
+        let op5 = op.replace("\"id\":4", "\"id\":5");
+        fs::write(
+            &jp,
+            format!("{op}\n{op5}\n{{\"undo\":5}}\n{{\"id\":1,\"bat"),
+        )
+        .unwrap();
+        let (ops, next_id, next_batch) = read_legacy(&jp).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!((next_id, next_batch), (6, 3));
+
+        let store = Arc::new(Store::memory().unwrap());
+        assert_eq!(import_legacy(&store, &jp).unwrap(), 1);
+        let mut j = Journal::open(store, true).unwrap();
+        assert_eq!(j.entries()[0].id, 4);
+        assert_eq!(j.begin_batch(), 3);
+        assert_eq!(j.next_id, 6, "undone ids are not reused");
     }
 
     #[test]
@@ -362,8 +404,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("lib");
         let exec = Executor::default();
-        let jp = d.path().join("j.jsonl");
-        let mut j = Journal::open(&jp, true).unwrap();
+        let db = d.path().join("afrs.db");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let mut j = Journal::open(store.clone(), true).unwrap();
 
         let a = d.path().join("in/a.mkv");
         fs::create_dir_all(a.parent().unwrap()).unwrap();
@@ -408,8 +451,9 @@ mod tests {
         assert_eq!(r, vec![Undone::Removed(a_dst.clone())]);
         assert!(a.exists() && !root.join("A").exists() && root.exists());
 
-        // Undo markers persist across reloads.
-        let j = Journal::open(&jp, false).unwrap();
+        // Undos persist across reloads.
+        drop(j);
+        let j = Journal::open(store, false).unwrap();
         assert!(j.entries().is_empty());
     }
 

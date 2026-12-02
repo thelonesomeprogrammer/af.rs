@@ -31,6 +31,21 @@ impl Sandbox {
     pub fn journal(&self) -> PathBuf {
         self.root().join("config/journal.jsonl")
     }
+    /// The database folder (default: `afrs.db` next to the journal).
+    pub fn database(&self) -> PathBuf {
+        self.root().join("config/afrs.db")
+    }
+    /// Active journal entries saved in the database (the database must not be in use).
+    pub fn journal_len(&self) -> usize {
+        if !self.database().exists() {
+            return 0;
+        }
+        let store = std::sync::Arc::new(afrs::store::Store::open(&self.database()).unwrap());
+        afrs::journal::Journal::open(store, false)
+            .unwrap()
+            .entries()
+            .len()
+    }
     pub fn config_path(&self) -> PathBuf {
         self.root().join("config/af.toml")
     }

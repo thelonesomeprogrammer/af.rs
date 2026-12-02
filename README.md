@@ -9,7 +9,7 @@
 - **Books in parts:** `Title (Part 1 of 2)`, `Title - Pt 2`, `Title, Part Two` and `Title (1 of 2)` in names or tags set `part` and `parts`. The title is looked up without the marker, and every part lands in the same book folder (`Sunrise on the Reaping/Part 1/`, `Part 2/`).
 - **Generic files:** you write a regex and a naming template.
 - **Subtitles and extras:** `.srt` files (with their `.en`/`.forced` tags), release `Subs/` folders, `.nfo` files and posters follow their main file.
-- **Safe:** nothing is touched until a download has settled. Writes are atomic (temp file plus rename). A journal remembers every operation, so files are never processed twice and `afrs undo` reverts whole batches.
+- **Safe:** nothing is touched until a download has settled. Writes are atomic (temp file plus rename). A journal remembers every operation, so files are never processed twice and `afrs undo` (or the History page) reverts whole batches.
 - **Tiny:** one static binary of about 9 MB in a `scratch` image. It uses about 2–3 MB of RAM while idle, with no database. An optional [review UI](#review-ui) is there for the rare file it cannot identify by itself.
 
 ## Quick start
@@ -27,7 +27,7 @@ services:
       AF_KIND: auto             # tv, movies, ebooks and audiobooks
       # AF_TMDB_API_KEY: "..."  # optional
     volumes:
-      - ./config:/config        # journal (undo history) and metadata cache
+      - ./config:/config        # afrs.db: undo history, review queue, caches
       - /srv/data:/data         # ONE mount holding downloads AND media
 ```
 
@@ -45,7 +45,20 @@ docker compose run --rm afrs run --action test
 2. A unit is processed only after its file count, size and modification time have stayed the same for `settle_secs`, and when it holds no partial-download files (`.part`, `.!qB`, `.crdownload`, ...).
 3. Each file is identified from its name, its parent folders inside the input, and its embedded tags. Online metadata is optional and conservative: an unclear match keeps the parsed name.
 4. The destination is rendered from the naming format. The file is hardlinked, moved, copied or symlinked, and its sidecars follow it.
-5. Every operation is appended to `/config/journal.jsonl`.
+5. Every operation is recorded in the journal, in the database at `/config/afrs.db`.
+
+### State and caching
+
+Everything `afrs` must remember across restarts lives in one embedded [SurrealDB](https://surrealdb.com) database, a folder at `/config/afrs.db` (SurrealKV engine, pure Rust, nothing to run next to it):
+
+- the **journal** (undo history, and the "already processed" check);
+- the **review queue** and dismissed files;
+- the **metadata cache** (provider responses, for `cache_ttl_hours`; expired entries are pruned at start);
+- the **audiobook scan cache**: whether an mp3 folder is a book or music needs its tags and play times, so the answer is kept until the files change. A restart no longer re-reads every music folder.
+
+Writes are transactional, so a crash never leaves half an operation behind. The database is locked by one process: while the daemon runs, `afrs undo`, `afrs run` and `afrs import` refuse to start (dry runs with `--action test` still work, without the saved history). Use the web UI's **History** page to undo, or stop the daemon first.
+
+Upgrading from a version that used `journal.jsonl`, `review.json` and `cache/`: they are imported into the new database on first start and renamed to `*.imported`.
 
 ## Configuration
 
@@ -77,7 +90,8 @@ kind = "tv"                # auto | tv | movie | ebook | audiobook | generic
 | `AF_CONFIG` | path of the config file |
 | `AF_SETTLE_SECS`, `AF_SCAN_INTERVAL_SECS`, `AF_INOTIFY` | `general.*` |
 | `AF_ACTION`, `AF_CONFLICT`, `AF_FALLBACK_COPY` | `general.*` |
-| `AF_JOURNAL`, `AF_CACHE_DIR` | `general.*` |
+| `AF_DATABASE` | `general.database` (default: `afrs.db` next to the journal) |
+| `AF_JOURNAL`, `AF_CACHE_DIR` | `general.*` (legacy files, imported once) |
 | `AF_TMDB_API_KEY`, `AF_TMDB_URL`, `AF_LANGUAGE`, `AF_BOOKS_URL`, `AF_CACHE_TTL_HOURS` | `metadata.*` |
 | `AF_INPUT` + `AF_OUTPUT` (+ `AF_KIND`, `AF_MATCH`, `AF_FORMAT`) | adds one watch folder |
 | `AF_UNCERTAIN`, `AF_REVIEW_FILE` | `general.uncertain`, `general.review_file` |
@@ -148,11 +162,13 @@ Example: a Plex-style movie folder with the TMDB id: `{title} ({year}) \{tmdb-{t
 
 - **TMDB** (movies and TV) is used only when `tmdb_api_key` is set. Get a free key at [themoviedb.org](https://www.themoviedb.org/settings/api).
 - **rreading-glasses** (books) is the public `https://api.bookinfo.pro` by default. Lookups go by ISBN, then ASIN, then title and author. You can self-host it, or set `books_url = ""` for offline mode.
-- Responses are cached in `/config/cache` for `cache_ttl_hours`. A lookup that fails, is rate-limited or doesn't clearly match keeps the name parsed from the file. Nothing is ever renamed after a guess.
+- Responses are cached in the database for `cache_ttl_hours`. A lookup that fails, is rate-limited or doesn't clearly match keeps the name parsed from the file. Nothing is ever renamed after a guess.
 
 ## Review UI
 
 Ideally you never open it. When `afrs` cannot identify a download with confidence, it does not guess: it holds the download for review. You fix it in a small web page, and `afrs` places it as usual, with its journal entry, sidecars and undo.
+
+It is an [axum](https://github.com/tokio-rs/axum) server with pages rendered on the server by [Maud](https://maud.lambda.xyz): plain HTML forms that work without JavaScript, every value escaped at compile time. Pages are gzipped; the stylesheet and script are linked by content hash and cached by the browser for good.
 
 ```toml
 [web]
@@ -191,7 +207,11 @@ afrs import "/data/downloads/books/scan_0042.pdf" --kind ebook \
 
 Detected values are kept unless you `--set` them, and `--set key=` (empty) removes one. Add `--action test` to only print where it would go, `--lookup` to also query the metadata provider with your values, and `--format`/`--dest` to override the naming. The file must be inside a watch input; to add something new, put it there first. Something already placed must be undone (`afrs undo`) before you import it again.
 
-Held items are kept in `/config/review.json`. `general.uncertain` chooses the behaviour: `hold`, or `place` (use the parsed name, as without the UI). It defaults to `hold` when `web.listen` is set and `place` otherwise.
+### History
+
+The **History** page lists what `afrs` placed, newest first, one card per batch (a file with its sidecars, or an audiobook folder). **Undo** reverts a batch, exactly like `afrs undo`, and works while the daemon runs.
+
+Held items are kept in the database. `general.uncertain` chooses the behaviour: `hold`, or `place` (use the parsed name, as without the UI). It defaults to `hold` when `web.listen` is set and `place` otherwise.
 
 ## CLI
 
