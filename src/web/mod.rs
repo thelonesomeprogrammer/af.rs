@@ -6,6 +6,7 @@
 //! POST must come from a page of this same host (`Origin`/`Referer`), which stops cross-site
 //! form posts.
 
+mod api;
 mod pages;
 pub mod util;
 
@@ -22,6 +23,7 @@ use crate::pipeline::{Engine, EventResult, Fix};
 use util::{field, parse_form, url_encode};
 
 const STYLE: &str = include_str!("style.css");
+const SCRIPT: &str = include_str!("app.js");
 const MAX_BODY: u64 = 1 << 20;
 
 type Shared = Arc<Mutex<Engine>>;
@@ -71,6 +73,22 @@ impl Reply {
             location: None,
         }
     }
+    fn json(status: u16, body: String) -> Self {
+        Self {
+            status,
+            body,
+            content_type: "application/json",
+            location: None,
+        }
+    }
+    fn asset(body: &str, content_type: &'static str) -> Self {
+        Self {
+            status: 200,
+            body: body.into(),
+            content_type,
+            location: None,
+        }
+    }
     fn redirect(to: String) -> Self {
         Self {
             status: 303,
@@ -115,7 +133,8 @@ fn handle(mut req: Request, password: Option<&str>, engine: &Shared) {
         .with_header(h("Referrer-Policy", "same-origin"))
         .with_header(h(
             "Content-Security-Policy",
-            "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; \
+form-action 'self'; frame-ancestors 'none'",
         ))
         .with_header(h("Cache-Control", "no-store"));
     if let Some(loc) = reply.location {
@@ -150,14 +169,31 @@ fn route(req: &mut Request, engine: &Shared) -> Reply {
         (Method::Get | Method::Head, []) => {
             let q = parse_form(query);
             let e = lock(engine);
-            Reply::html(200, pages::queue(e.review.items(), field(&q, "msg")))
+            let list = api::item_list(e.review.items(), field(&q, "page"));
+            Reply::html(200, pages::queue(&list, field(&q, "msg")))
         }
-        (Method::Get | Method::Head, ["style.css"]) => Reply {
-            status: 200,
-            body: STYLE.into(),
-            content_type: "text/css; charset=utf-8",
-            location: None,
-        },
+        (Method::Get | Method::Head, ["api", "items"]) => {
+            let q = parse_form(query);
+            let e = lock(engine);
+            json(&api::item_list(e.review.items(), field(&q, "page")))
+        }
+        (Method::Get | Method::Head, ["api", "entries"]) => {
+            let q = parse_form(query);
+            let e = lock(engine);
+            match api::resolve_dir(&e, field(&q, "dir")) {
+                Some((dir, input)) => json(&api::entry_list(&e, &dir, &input, field(&q, "page"))),
+                None => Reply::json(
+                    404,
+                    r#"{"error":"not a folder inside a watch input"}"#.into(),
+                ),
+            }
+        }
+        (Method::Get | Method::Head, ["style.css"]) => {
+            Reply::asset(STYLE, "text/css; charset=utf-8")
+        }
+        (Method::Get | Method::Head, ["app.js"]) => {
+            Reply::asset(SCRIPT, "text/javascript; charset=utf-8")
+        }
         (Method::Get | Method::Head, ["item", id]) => {
             let Ok(id) = id.parse() else {
                 return Reply::html(404, pages::not_found());
@@ -174,7 +210,7 @@ fn route(req: &mut Request, engine: &Shared) -> Reply {
         (Method::Get | Method::Head, ["add"]) => {
             let q = parse_form(query);
             let e = lock(engine);
-            add_page(&e, field(&q, "dir"), None)
+            add_page(&e, field(&q, "dir"), field(&q, "page"), None)
         }
         (Method::Post, ["add"]) => {
             if !same_origin(req) {
@@ -188,7 +224,7 @@ fn route(req: &mut Request, engine: &Shared) -> Reply {
             let kind = field(&form, "kind").and_then(|k| k.parse().ok());
             let mut e = lock(engine);
             if path.is_empty() {
-                return add_page(&e, None, Some("Enter the path of a file or folder."));
+                return add_page(&e, None, None, Some("Enter the path of a file or folder."));
             }
             match e.add_manual(std::path::Path::new(path), kind) {
                 Ok(id) => Reply::redirect(format!("/item/{id}")),
@@ -196,7 +232,7 @@ fn route(req: &mut Request, engine: &Shared) -> Reply {
                     let parent = std::path::Path::new(path)
                         .parent()
                         .map(|p| p.display().to_string());
-                    add_page(&e, parent.as_deref(), Some(&format!("{err:#}")))
+                    add_page(&e, parent.as_deref(), None, Some(&format!("{err:#}")))
                 }
             }
         }
@@ -231,73 +267,23 @@ fn read_form(req: &mut Request) -> Result<Vec<(String, String)>, Reply> {
     Ok(parse_form(&body))
 }
 
-/// `GET /add`: the watch folders, or one folder inside a watch input (`dir`). Paths outside
-/// the watch inputs are never listed.
-fn add_page(e: &Engine, dir: Option<&str>, error: Option<&str>) -> Reply {
-    use std::path::{Component, PathBuf};
-    let watches: Vec<(PathBuf, PathBuf, crate::config::Kind)> = e
+/// `GET /add`: the watch folders, or one page of a folder inside a watch input (`dir`).
+/// Paths outside the watch inputs are never listed.
+fn add_page(e: &Engine, dir: Option<&str>, page: Option<&str>, error: Option<&str>) -> Reply {
+    let watches: Vec<_> = e
         .watch_folders()
         .map(|(i, o, k)| (i.to_path_buf(), o.to_path_buf(), k))
         .collect();
-    let dir = dir
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .and_then(|d| std::path::absolute(d).ok())
-        .filter(|d| !d.components().any(|c| matches!(c, Component::ParentDir)))
-        .and_then(|d| {
-            let input = watches
-                .iter()
-                .filter(|(i, _, _)| d.starts_with(i))
-                .max_by_key(|(i, _, _)| i.components().count())?
-                .0
-                .clone();
-            std::fs::symlink_metadata(&d)
-                .ok()
-                .filter(|m| m.is_dir())
-                .map(|_| (d, input))
-        });
-    let mut entries = Vec::new();
-    if let Some((d, _)) = &dir
-        && let Ok(rd) = std::fs::read_dir(d)
-    {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let name = ent.file_name().to_string_lossy().into_owned();
-            let Ok(t) = ent.file_type() else { continue };
-            if name.starts_with('.') || !(t.is_dir() || t.is_file()) {
-                continue;
-            }
-            let status = if t.is_file() {
-                file_status(e, &p)
-            } else {
-                None
-            };
-            entries.push(pages::Entry {
-                path: p,
-                name,
-                dir: t.is_dir(),
-                status,
-            });
-        }
-        entries.sort_by(|a, b| (!a.dir, &a.name).cmp(&(!b.dir, &b.name)));
-    }
+    let list = api::resolve_dir(e, dir).map(|(d, input)| api::entry_list(e, &d, &input, page));
     let status = if error.is_some() { 422 } else { 200 };
-    let dir = dir.as_ref().map(|(d, i)| (d.as_path(), i.as_path()));
-    Reply::html(status, pages::add(&watches, dir, &entries, error))
+    Reply::html(status, pages::add(&watches, list.as_ref(), error))
 }
 
-fn file_status(e: &Engine, p: &std::path::Path) -> Option<String> {
-    let fp = crate::journal::fingerprint(p)?;
-    if let Some(prev) = e.journal.already_processed(p, fp) {
-        return Some(format!("placed at {}", prev.dst.display()));
+fn json<T: serde::Serialize>(v: &T) -> Reply {
+    match serde_json::to_string(v) {
+        Ok(body) => Reply::json(200, body),
+        Err(_) => Reply::json(500, r#"{"error":"serialization failed"}"#.into()),
     }
-    if let Some(item) = e.review.held(p, fp) {
-        return Some(format!("waiting for review: {}", item.reason));
-    }
-    if e.review.is_dismissed(p, fp) {
-        return Some("dismissed".into());
-    }
-    None
 }
 
 fn fix_from(form: &[(String, String)], default_kind: crate::config::Kind) -> Fix {
@@ -329,8 +315,14 @@ fn fix_from(form: &[(String, String)], default_kind: crate::config::Kind) -> Fix
     }
 }
 
-fn back(msg: &str) -> Reply {
-    Reply::redirect(format!("/?msg={}", url_encode(msg)))
+/// Back to the list, on the page the form came from (if any).
+fn back(form: &[(String, String)], msg: &str) -> Reply {
+    let page = field(form, "page")
+        .and_then(|p| p.trim().parse::<usize>().ok())
+        .filter(|&p| p > 1)
+        .map(|p| format!("page={p}&"))
+        .unwrap_or_default();
+    Reply::redirect(format!("/?{page}msg={}", url_encode(msg)))
 }
 
 fn post(engine: &Shared, id: u64, action: &str, form: &[(String, String)]) -> Reply {
@@ -385,7 +377,7 @@ fn post(engine: &Shared, id: u64, action: &str, form: &[(String, String)]) -> Re
                             format!(" → {}", d.strip_prefix(out).unwrap_or(&d).display())
                         })
                         .unwrap_or_default();
-                    return back(&format!("Placed {name}{dst}"));
+                    return back(form, &format!("Placed {name}{dst}"));
                 }
                 let why: Vec<String> = events
                     .iter()
@@ -422,18 +414,20 @@ fn post(engine: &Shared, id: u64, action: &str, form: &[(String, String)]) -> Re
             }
         },
         "retry" => match e.retry(id) {
-            Ok(report) if report.held() > 0 => back(&format!("{name} is still not identified")),
-            Ok(report) if report.errors() > 0 => back(&format!("{name}: retry failed")),
-            Ok(report) if report.done() > 0 => back(&format!("Placed {name}")),
-            Ok(_) => back(&format!("Retried {name}")),
-            Err(err) => back(&format!("{name}: {err:#}")),
+            Ok(report) if report.held() > 0 => {
+                back(form, &format!("{name} is still not identified"))
+            }
+            Ok(report) if report.errors() > 0 => back(form, &format!("{name}: retry failed")),
+            Ok(report) if report.done() > 0 => back(form, &format!("Placed {name}")),
+            Ok(_) => back(form, &format!("Retried {name}")),
+            Err(err) => back(form, &format!("{name}: {err:#}")),
         },
         "dismiss" => match e.dismiss(id) {
             Ok(()) if item.reason == crate::review::HoldReason::Manual => {
-                back(&format!("Cancelled {name}"))
+                back(form, &format!("Cancelled {name}"))
             }
-            Ok(()) => back(&format!("Dismissed {name}")),
-            Err(err) => back(&format!("{name}: {err:#}")),
+            Ok(()) => back(form, &format!("Dismissed {name}")),
+            Err(err) => back(form, &format!("{name}: {err:#}")),
         },
         _ => Reply::html(404, pages::not_found()),
     }

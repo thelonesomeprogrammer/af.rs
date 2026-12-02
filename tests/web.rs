@@ -219,3 +219,133 @@ fn add_an_item_by_hand() {
     assert_eq!(st, 403);
     drop(engine);
 }
+
+fn get_with_headers(addr: SocketAddr, path: &str) -> (u16, String, String, String) {
+    let mut r = agent().get(format!("http://{addr}{path}")).call().unwrap();
+    let hdr = |n: &str| {
+        r.headers()
+            .get(n)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    let (ct, csp) = (hdr("content-type"), hdr("content-security-policy"));
+    (
+        r.status().as_u16(),
+        ct,
+        csp,
+        r.body_mut().read_to_string().unwrap(),
+    )
+}
+
+fn cards(html: &str) -> usize {
+    html.matches("<article class=\"card\">").count()
+}
+
+#[test]
+fn queue_is_paged_ten_at_a_time() {
+    let s = Sandbox::new();
+    for i in 0..11 {
+        s.file(&format!("unknown{i:02}.mkv"), b"1");
+    }
+    s.file("<script>alert(1)</script>.mkv", b"1");
+    let (addr, engine) = start(&s, None);
+    let origin = format!("http://{addr}");
+    assert_eq!(engine.lock().unwrap().review.items().len(), 12);
+
+    let (st, html) = get(addr, "/", None);
+    assert_eq!(st, 200);
+    assert!(html.contains("12 items need attention"), "{html}");
+    assert_eq!(cards(&html), 10);
+    assert!(html.contains("href=\"/?page=2\""), "pager: {html}");
+    assert!(html.contains("1–10 of 12"), "{html}");
+
+    let (_, html) = get(addr, "/?page=2", None);
+    assert_eq!(cards(&html), 2);
+    assert!(html.contains("11–12 of 12"), "{html}");
+    let (_, html) = get(addr, "/?page=99", None);
+    assert_eq!(cards(&html), 2, "clamped to the last page");
+
+    let (st, ct, _, body) = get_with_headers(addr, "/api/items?page=2");
+    assert_eq!(st, 200);
+    assert!(ct.starts_with("application/json"), "{ct}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["page"], 2);
+    assert_eq!(v["pages"], 2);
+    assert_eq!(v["total"], 12);
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items[0]["id"].is_u64());
+    assert!(items[0]["files"].is_array());
+    // Raw data in JSON; the page script inserts it as text, never as HTML.
+    assert!(
+        items
+            .iter()
+            .any(|it| it["src"] == "<script>alert(1)</script>.mkv"),
+        "{body}"
+    );
+
+    // Dismissing from page 2 comes back to page 2.
+    let id = items[0]["id"].as_u64().unwrap();
+    let (st, _, loc) = post(
+        addr,
+        &format!("/item/{id}/dismiss"),
+        Some(&origin),
+        "page=2",
+    );
+    assert_eq!(st, 303);
+    assert!(loc.starts_with("/?page=2&msg=Dismissed"), "{loc}");
+    let (_, html) = get(addr, &loc, None);
+    assert!(html.contains("11 items need attention"), "{html}");
+    assert_eq!(cards(&html), 1);
+}
+
+#[test]
+fn folder_browser_is_paged() {
+    let s = Sandbox::new();
+    let (addr, _engine) = start(&s, None);
+    for i in 0..12 {
+        s.file(&format!("lots/file{i:02}.mkv"), b"1");
+    }
+    s.file("lots/sub/inner.mkv", b"1");
+    let dir = s.input().join("lots").display().to_string();
+    let q = afrs::web::util::url_encode(&dir);
+
+    let (st, html) = get(addr, &format!("/add?dir={q}"), None);
+    assert_eq!(st, 200);
+    assert_eq!(html.matches("<li class=\"row").count(), 10);
+    assert!(html.contains("sub/"), "folders first: {html}");
+    assert!(html.contains(&format!("/add?dir={q}&amp;page=2")), "{html}");
+
+    let (_, html) = get(addr, &format!("/add?dir={q}&page=2"), None);
+    assert_eq!(html.matches("<li class=\"row").count(), 3);
+    assert!(html.contains("file11.mkv"), "{html}");
+
+    let (st, _, _, body) = get_with_headers(addr, &format!("/api/entries?dir={q}&page=2"));
+    assert_eq!(st, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (v["total"].as_u64(), v["pages"].as_u64()),
+        (Some(13), Some(2))
+    );
+    assert_eq!(v["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(v["dir"], dir);
+
+    let (st, _, _, body) = get_with_headers(addr, "/api/entries?dir=%2Fetc");
+    assert_eq!(st, 404);
+    assert!(!body.contains("passwd"), "{body}");
+}
+
+#[test]
+fn script_is_served_and_allowed() {
+    let s = Sandbox::new();
+    let (addr, _) = start(&s, None);
+    let (st, ct, _, body) = get_with_headers(addr, "/app.js");
+    assert_eq!(st, 200);
+    assert!(ct.starts_with("text/javascript"), "{ct}");
+    assert!(body.contains("/api/items"));
+    assert!(!body.contains("innerHTML"), "data is never parsed as HTML");
+    let (_, _, csp, html) = get_with_headers(addr, "/");
+    assert!(csp.contains("script-src 'self'"), "{csp}");
+    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(html.contains("<script src=\"/app.js\" defer>"), "{html}");
+}
