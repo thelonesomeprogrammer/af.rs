@@ -39,9 +39,12 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 maud = { version = "0.27", features = ["axum"] }
 surrealdb = { version = "4", default-features = false, features = ["kv-surrealkv", "kv-mem"] }
-mimalloc = { version = "0.1", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 tower-http = { version = "0.6", features = ["set-header", "compression-gzip"] }
+
+# Only the static musl build (the Docker image) uses mimalloc: see src/main.rs.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 insta = "1"

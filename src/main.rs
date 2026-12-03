@@ -10,8 +10,9 @@ use afrs::journal::Undone;
 use afrs::meta::Lookup;
 use afrs::pipeline::{Engine, EventResult, Fix, Report};
 
-/// musl's allocator is slow under the multithreaded load of the database and the web server;
-/// mimalloc is much faster there (and no slower elsewhere).
+/// musl's allocator (the static Docker image) is slow under the multithreaded load of the
+/// database and the web server; mimalloc is much faster there. glibc's is fine and leaner.
+#[cfg(target_env = "musl")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

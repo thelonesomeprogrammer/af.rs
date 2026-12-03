@@ -67,6 +67,9 @@ pub fn spawn(
     let rt = tokio::runtime::Builder::new_multi_thread()
         // Handlers run on the blocking pool behind the engine mutex: one worker is plenty.
         .worker_threads(1)
+        // Handlers queue on the engine mutex anyway: more blocking threads would only idle
+        // (tokio's default allows 512, each with its own allocator caches).
+        .max_blocking_threads(4)
         .thread_name("web")
         .enable_all()
         .build()

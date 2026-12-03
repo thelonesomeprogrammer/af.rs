@@ -56,9 +56,27 @@ Everything `afrs` must remember across restarts lives in one embedded [SurrealDB
 - the **metadata cache** (provider responses, for `cache_ttl_hours`; expired entries are pruned at start);
 - the **audiobook scan cache**: whether an mp3 folder is a book or music needs its tags and play times, so the answer is kept until the files change. A restart no longer re-reads every music folder.
 
-Writes are transactional, so a crash never leaves half an operation behind. The database's storage thread pool defaults to 4 workers; set `SURREAL_KVS_THREADPOOL_SIZE` to change it. The database is locked by one process: while the daemon runs, `afrs undo`, `afrs run` and `afrs import` refuse to start (dry runs with `--action test` still work, without the saved history). Use the web UI's **History** page to undo, or stop the daemon first.
+Saving is write-behind: placing a file only queues its journal entry, and a writer thread commits everything queued as one transaction (a bulk insert per table), flushed to disk on every commit. Web actions and CLI commands wait for their changes to be saved before they answer, and a clean stop saves everything; a crash can lose only the few milliseconds of changes still queued (the old JSON journal was never flushed to disk at all). `AF_DB_SYNC` sets when the database flushes: `every` commit (default), an interval such as `1s`, or `never`. The database's storage thread pool defaults to 4 workers; set `SURREAL_KVS_THREADPOOL_SIZE` to change it. The database is locked by one process: while the daemon runs, `afrs undo`, `afrs run` and `afrs import` refuse to start (dry runs with `--action test` still work, without the saved history). Use the web UI's **History** page to undo, or stop the daemon first.
 
 Upgrading from a version that used `journal.jsonl`, `review.json` and `cache/`: they are imported into the new database on first start and renamed to `*.imported`.
+
+### Performance
+
+Measured on one 4-core machine, release builds (glibc), the last version with JSON files vs this one:
+
+| | JSON files + tiny_http | SurrealDB + axum |
+| --- | --- | --- |
+| Place 2 000 files (`afrs run`) | 0.55 s | 0.32 s |
+| First start with a 20 000-entry journal (one-time import) | 0.05 s | 0.7 s |
+| Start with a 20 000-entry journal | 0.04 s | 0.2 s |
+| Review UI, 1 client | 23 req/s, 44 ms each | ~3 000–4 300 req/s, under 0.5 ms each |
+| Review UI, 32 clients | 200–650 req/s | 7 500–13 500 req/s |
+| Restart with music in the inputs | re-reads every music folder's tags | answered from the scan cache |
+| Binary / idle RSS | 6.4 MB / 9 MB | 59 MB / 47 MB |
+
+The embedded database costs memory and a fixed ~0.2 s to open; in return writes are transactional, caches survive restarts, and the web UI no longer waits ~40 ms on every request. The Docker image (static musl) uses [mimalloc](https://github.com/microsoft/mimalloc), since musl's own allocator is slow with many threads.
+
+SurrealDB's embedded engine always compiles in its full feature set (geo, full-text and vector search, CJK tokenizer, HTML sanitizer, object storage, ...): `surrealdb-engine-local` enables them unconditionally, so they cannot be switched off from `afrs`. Our own dependencies only enable the features they use.
 
 ## Configuration
 
@@ -91,6 +109,7 @@ kind = "tv"                # auto | tv | movie | ebook | audiobook | generic
 | `AF_SETTLE_SECS`, `AF_SCAN_INTERVAL_SECS`, `AF_INOTIFY` | `general.*` |
 | `AF_ACTION`, `AF_CONFLICT`, `AF_FALLBACK_COPY` | `general.*` |
 | `AF_DATABASE` | `general.database` (default: `afrs.db` next to the journal) |
+| `AF_DB_SYNC` | when the database flushes to disk: `every` (default), `1s`, `never` |
 | `AF_JOURNAL`, `AF_CACHE_DIR` | `general.*` (legacy files, imported once) |
 | `AF_TMDB_API_KEY`, `AF_TMDB_URL`, `AF_LANGUAGE`, `AF_BOOKS_URL`, `AF_CACHE_TTL_HOURS` | `metadata.*` |
 | `AF_INPUT` + `AF_OUTPUT` (+ `AF_KIND`, `AF_MATCH`, `AF_FORMAT`) | adds one watch folder |
