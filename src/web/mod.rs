@@ -389,7 +389,11 @@ async fn history_undo(
     with_engine(&st, move |e| {
         let exec = e.executor().clone();
         let page = page_param(&form);
-        match e.journal.undo_batch(batch, &exec) {
+        match e
+            .journal
+            .undo_batch(batch, &exec)
+            .and_then(|u| e.flush().map(|()| u))
+        {
             Ok(undone) if undone.is_empty() => redirect(&format!(
                 "/history?{page}msg={}",
                 url_encode("Nothing to undo")

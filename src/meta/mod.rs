@@ -85,6 +85,13 @@ impl Http {
             .timeout_global(Some(timeout))
             // Statuses are handled in `get_json`, so 429/503 can be retried.
             .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .unversioned_rustls_crypto_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .build(),
+            )
             .user_agent(concat!(
                 "afrs/",
                 env!("CARGO_PKG_VERSION"),

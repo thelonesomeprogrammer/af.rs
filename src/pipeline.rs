@@ -723,6 +723,7 @@ impl Engine {
         if done {
             self.review.remove(id)?;
         }
+        self.flush()?;
         Ok(events)
     }
 
@@ -890,7 +891,9 @@ impl Engine {
     pub fn add_manual(&mut self, path: &Path, kind: Option<Kind>) -> Result<u64> {
         let item = self.manual_item(path, kind)?;
         tracing::info!("{}: added for manual import", item.unit.display());
-        self.review.add(item)
+        let id = self.review.add(item)?;
+        self.flush()?;
+        Ok(id)
     }
 
     /// Import a file or folder in one step with the user's own metadata (`afrs import`).
@@ -903,6 +906,7 @@ impl Engine {
             // It may have been waiting in the review queue.
             self.review.release(&item.files)?;
         }
+        self.flush()?;
         Ok((plan, events))
     }
 
@@ -910,9 +914,12 @@ impl Engine {
     pub fn retry(&mut self, id: u64) -> Result<Report> {
         let item = self.review.remove(id)?.context("no such review item")?;
         if fs::symlink_metadata(&item.unit).is_err() {
+            self.flush()?;
             return Ok(Report::default());
         }
-        self.run_paths(std::slice::from_ref(&item.unit))
+        let report = self.run_paths(std::slice::from_ref(&item.unit))?;
+        self.flush()?;
+        Ok(report)
     }
 
     /// Leave a held item's files alone for good (until they change). An item added by hand
@@ -924,7 +931,17 @@ impl Engine {
         } else {
             self.review.dismiss(id)?;
         }
-        Ok(())
+        self.flush()
+    }
+
+    /// Wait until the changes so far are saved in the database, and report a failed save.
+    /// Saving is write-behind (see [`crate::store`]): actions a user waits for call this, so
+    /// an error reaches them; bulk scans just log it.
+    pub fn flush(&self) -> Result<()> {
+        match &self.store {
+            Some(s) => s.flush(),
+            None => Ok(()),
+        }
     }
 
     /// The watches as `(input, output, kind)`.
