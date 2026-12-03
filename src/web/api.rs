@@ -201,3 +201,52 @@ fn file_status(e: &Engine, p: &Path) -> Option<String> {
     }
     None
 }
+
+/// One undoable batch of the journal (a main file plus its extras, or one audiobook folder).
+#[derive(Debug, Serialize)]
+pub struct HistoryBatch {
+    pub batch: u64,
+    /// The first destination, relative to its library.
+    pub title: String,
+    pub action: String,
+    pub ago: String,
+    /// `(source, destination)` of every operation, destination relative to its library.
+    pub moves: Vec<(String, String)>,
+}
+
+/// One page of the journal, newest batch first.
+#[derive(Debug, Serialize)]
+pub struct HistoryList {
+    pub page: usize,
+    pub pages: usize,
+    pub total: usize,
+    pub batches: Vec<HistoryBatch>,
+}
+
+pub fn history_list(entries: &[crate::journal::Entry], page: Option<&str>) -> HistoryList {
+    let mut batches: Vec<&[crate::journal::Entry]> =
+        entries.chunk_by(|a, b| a.batch == b.batch).collect();
+    batches.reverse();
+    let p = paginate(batches.len(), page);
+    HistoryList {
+        page: p.page,
+        pages: p.pages,
+        total: p.total,
+        batches: batches[p.range.clone()]
+            .iter()
+            .map(|ops| {
+                let first = &ops[0];
+                HistoryBatch {
+                    batch: first.batch,
+                    title: rel(&first.dst, &first.root),
+                    action: first.action.to_string(),
+                    ago: ago(first.ts),
+                    moves: ops
+                        .iter()
+                        .map(|e| (e.src.display().to_string(), rel(&e.dst, &e.root)))
+                        .collect(),
+                }
+            })
+            .collect(),
+    }
+}

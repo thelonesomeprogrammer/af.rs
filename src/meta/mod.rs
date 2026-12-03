@@ -1,4 +1,5 @@
-//! Online metadata: an HTTP client with an on-disk JSON cache, plus the providers
+//! Online metadata: an HTTP client with a persistent cache (the `http_cache` table of the
+//! database), plus the providers
 //! (TMDB for video, rreading-glasses for books).
 
 pub mod embedded;
@@ -7,8 +8,8 @@ pub mod tmdb;
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -16,12 +17,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{Config, Kind};
+use crate::store::{self, Store};
 use crate::template::Vars;
 
-/// Blocking HTTP GET for JSON, with a disk cache keyed by URL (secrets excluded).
+/// Blocking HTTP GET for JSON, with a persistent cache keyed by URL (secrets excluded).
 pub struct Http {
     agent: ureq::Agent,
-    cache_dir: Option<PathBuf>,
+    store: Option<Arc<Store>>,
     ttl: Duration,
     memo: Mutex<HashMap<String, Value>>,
 }
@@ -41,11 +43,27 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// 64-bit FNV-1a: stable across Rust versions, unlike `DefaultHasher`.
-fn fnv1a(s: &str) -> u64 {
-    s.bytes().fold(0xcbf29ce484222325, |h, b| {
-        (h ^ b as u64).wrapping_mul(0x100000001b3)
-    })
+/// Import the `*.json` files of a legacy cache folder into the store (one-time).
+pub(crate) fn import_legacy_cache(store: &Store, dir: &Path) -> Result<usize> {
+    let mut n = 0;
+    let mut ops = Vec::new();
+    for e in fs::read_dir(dir)?.flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&p)
+            && let Ok(entry) = serde_json::from_str::<CacheEntry>(&text)
+        {
+            ops.push(store::Op::put(store::HTTP_CACHE, &entry.key, 0, &entry)?);
+            n += 1;
+            if ops.len() >= 256 {
+                store.write(std::mem::take(&mut ops))?;
+            }
+        }
+    }
+    store.write(ops)?;
+    Ok(n)
 }
 
 /// Percent-encode a query value (RFC 3986 unreserved characters are kept).
@@ -62,7 +80,7 @@ pub fn encode(s: &str) -> String {
 }
 
 impl Http {
-    pub fn new(timeout: Duration, cache_dir: Option<PathBuf>, ttl: Duration) -> Self {
+    pub fn new(timeout: Duration, store: Option<Arc<Store>>, ttl: Duration) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             // Statuses are handled in `get_json`, so 429/503 can be retried.
@@ -75,7 +93,7 @@ impl Http {
             .build();
         Self {
             agent: config.into(),
-            cache_dir,
+            store,
             ttl,
             memo: Mutex::new(HashMap::new()),
         }
@@ -87,42 +105,41 @@ impl Http {
         if let Some(v) = self.memo.lock().unwrap().get(key) {
             return Ok(v.clone());
         }
-        let path = self
-            .cache_dir
-            .as_ref()
-            .map(|d| d.join(format!("{:016x}.json", fnv1a(key))));
-        if let Some(p) = &path
-            && let Ok(text) = fs::read_to_string(p)
-            && let Ok(e) = serde_json::from_str::<CacheEntry>(&text)
-            && e.key == key
-            && now().saturating_sub(e.t) < self.ttl.as_secs()
-        {
-            tracing::trace!("cache hit {key}");
-            self.memo.lock().unwrap().insert(key.into(), e.body.clone());
-            return Ok(e.body);
+        if let Some(db) = &self.store {
+            match db.get::<CacheEntry>(store::HTTP_CACHE, key) {
+                Ok(Some(e)) if e.key == key && now().saturating_sub(e.t) < self.ttl.as_secs() => {
+                    tracing::trace!("cache hit {key}");
+                    self.memo.lock().unwrap().insert(key.into(), e.body.clone());
+                    return Ok(e.body);
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("cannot read metadata cache: {e:#}"),
+            }
         }
 
         let body = self.fetch(url, key, headers)?;
 
-        if let Some(p) = &path {
+        if let Some(db) = &self.store {
             let entry = CacheEntry {
                 t: now(),
                 key: key.into(),
                 body: body.clone(),
             };
-            let write = || -> Result<()> {
-                fs::create_dir_all(p.parent().unwrap())?;
-                let tmp = p.with_extension("tmp");
-                fs::write(&tmp, serde_json::to_vec(&entry)?)?;
-                fs::rename(&tmp, p)?;
-                Ok(())
-            };
-            if let Err(e) = write() {
-                tracing::warn!("cannot write metadata cache {}: {e:#}", p.display());
+            if let Err(e) = db.put(store::HTTP_CACHE, key, 0, &entry) {
+                tracing::warn!("cannot write metadata cache: {e:#}");
             }
         }
         self.memo.lock().unwrap().insert(key.into(), body.clone());
         Ok(body)
+    }
+
+    /// Drop cache entries older than the TTL.
+    pub fn expire(&self) {
+        if let Some(db) = &self.store
+            && let Err(e) = db.expire(store::HTTP_CACHE, now().saturating_sub(self.ttl.as_secs()))
+        {
+            tracing::warn!("cannot expire metadata cache: {e:#}");
+        }
     }
 
     /// GET with retries: rate limits (429) and temporary outages (502/503/504) are retried
@@ -179,13 +196,14 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    pub fn from_config(cfg: &Config) -> Self {
+    pub fn from_config(cfg: &Config, store: Option<Arc<Store>>) -> Self {
         let m = &cfg.metadata;
-        let http = std::sync::Arc::new(Http::new(
+        let http = Arc::new(Http::new(
             Duration::from_secs(m.timeout_secs.max(1)),
-            Some(cfg.general.cache_dir.clone()),
+            store,
             Duration::from_secs(m.cache_ttl_hours * 3600),
         ));
+        http.expire();
         let tmdb = m
             .tmdb_api_key
             .as_deref()

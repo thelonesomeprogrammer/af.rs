@@ -1,22 +1,31 @@
 //! The optional review web UI: lists units afrs could not identify with confidence and lets a
-//! human fix them. In normal operation nobody needs to open it.
+//! human fix them, add items by hand and undo past operations. In normal operation nobody
+//! needs to open it.
 //!
-//! A tiny synchronous HTTP server on its own thread. It shares the [`Engine`] with the daemon
-//! through a mutex. Every request is checked for the optional basic-auth password, and every
-//! POST must come from a page of this same host (`Origin`/`Referer`), which stops cross-site
-//! form posts.
+//! An [axum] server on its own thread and tokio runtime; pages are rendered on the server with
+//! Maud ([`pages`]). It shares the [`Engine`] with the daemon through a mutex; handlers lock it
+//! on the blocking pool, since the engine does file and network I/O. Every request is checked
+//! for the optional basic-auth password, and every POST must come from a page of this same
+//! host (`Origin`/`Referer`), which stops cross-site form posts.
 
 mod api;
 mod pages;
 pub mod util;
 
-use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-use anyhow::{Result, anyhow};
-use tiny_http::{Header, Method, Request, Response, Server};
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, RawQuery, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use maud::Markup;
+use tower_http::compression::CompressionLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::action::Outcome;
 use crate::pipeline::{Engine, EventResult, Fix};
@@ -24,9 +33,22 @@ use util::{field, parse_form, url_encode};
 
 const STYLE: &str = include_str!("style.css");
 const SCRIPT: &str = include_str!("app.js");
-const MAX_BODY: u64 = 1 << 20;
+/// Content hashes of the assets, computed at compile time. Pages link `/style.css?v=<hash>`,
+/// so browsers can keep the files forever and still see a new build at once.
+const STYLE_HASH: u64 = fnv1a(STYLE.as_bytes());
+const SCRIPT_HASH: u64 = fnv1a(SCRIPT.as_bytes());
+const MAX_BODY: usize = 1 << 20;
+const CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; \
+form-action 'self'; frame-ancestors 'none'";
 
 type Shared = Arc<Mutex<Engine>>;
+type Form = Vec<(String, String)>;
+
+#[derive(Clone)]
+struct AppState {
+    engine: Shared,
+    password: Option<Arc<str>>,
+}
 
 /// Start the web UI on `addr`. Returns the bound address (useful with port 0).
 pub fn spawn(
@@ -34,123 +56,119 @@ pub fn spawn(
     password: Option<String>,
     engine: Shared,
 ) -> Result<(SocketAddr, JoinHandle<()>)> {
-    let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
-    let bound = server
-        .server_addr()
-        .to_ip()
-        .ok_or_else(|| anyhow!("not an IP address: {addr}"))?;
+    let listener =
+        std::net::TcpListener::bind(addr).with_context(|| format!("cannot listen on {addr}"))?;
+    listener.set_nonblocking(true)?;
+    let bound = listener.local_addr()?;
+    let app = router(AppState {
+        engine,
+        password: password.map(Arc::from),
+    });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        // Handlers run on the blocking pool behind the engine mutex: one worker is plenty.
+        .worker_threads(1)
+        // Handlers queue on the engine mutex anyway: more blocking threads would only idle
+        // (tokio's default allows 512).
+        .max_blocking_threads(4)
+        .thread_name("web")
+        .enable_all()
+        .build()
+        .context("cannot start the web runtime")?;
     let handle = std::thread::Builder::new()
         .name("web".into())
         .spawn(move || {
-            for req in server.incoming_requests() {
-                handle(req, password.as_deref(), &engine);
+            let served = rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener)?;
+                axum::serve(listener, app).await
+            });
+            if let Err(e) = served {
+                tracing::error!("web UI stopped: {e}");
             }
         })?;
     Ok((bound, handle))
 }
 
-struct Reply {
-    status: u16,
-    body: String,
-    content_type: &'static str,
-    location: Option<String>,
+fn router(state: AppState) -> Router {
+    let headers = [
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "same-origin"),
+        (header::CONTENT_SECURITY_POLICY, CSP),
+        (header::CACHE_CONTROL, "no-store"),
+    ];
+    let mut app = Router::new()
+        .route("/", get(queue_page))
+        .route("/api/items", get(api_items))
+        .route("/api/entries", get(api_entries))
+        .route("/api/history", get(api_history))
+        .route(
+            "/style.css",
+            get(|headers: HeaderMap| asset(headers, STYLE, STYLE_HASH, "text/css; charset=utf-8")),
+        )
+        .route(
+            "/app.js",
+            get(|headers: HeaderMap| {
+                asset(
+                    headers,
+                    SCRIPT,
+                    SCRIPT_HASH,
+                    "text/javascript; charset=utf-8",
+                )
+            }),
+        )
+        .route("/item/{id}", get(item_page))
+        .route("/item/{id}/{action}", post(item_post))
+        .route("/add", get(add_get).post(add_post))
+        .route("/history", get(history_page))
+        .route("/history/{batch}/undo", post(history_undo))
+        .fallback(fallback)
+        .method_not_allowed_fallback(fallback)
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .layer(DefaultBodyLimit::max(MAX_BODY));
+    for (name, value) in headers {
+        // `if_not_present`: assets set their own long-lived Cache-Control.
+        app = app.layer(SetResponseHeaderLayer::if_not_present(
+            name,
+            HeaderValue::from_static(value),
+        ));
+    }
+    app.layer(CompressionLayer::new().gzip(true))
+        .with_state(state)
 }
 
-impl Reply {
-    fn html(status: u16, body: String) -> Self {
-        Self {
-            status,
-            body,
-            content_type: "text/html; charset=utf-8",
-            location: None,
-        }
-    }
-    fn text(status: u16, body: &str) -> Self {
-        Self {
-            status,
-            body: body.into(),
-            content_type: "text/plain; charset=utf-8",
-            location: None,
-        }
-    }
-    fn json(status: u16, body: String) -> Self {
-        Self {
-            status,
-            body,
-            content_type: "application/json",
-            location: None,
-        }
-    }
-    fn asset(body: &str, content_type: &'static str) -> Self {
-        Self {
-            status: 200,
-            body: body.into(),
-            content_type,
-            location: None,
-        }
-    }
-    fn redirect(to: String) -> Self {
-        Self {
-            status: 303,
-            body: String::new(),
-            content_type: "text/plain; charset=utf-8",
-            location: Some(to),
-        }
-    }
-}
-
-fn header<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
-    req.headers()
-        .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str())
-}
-
-fn h(name: &str, value: &str) -> Header {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid header")
-}
-
-fn handle(mut req: Request, password: Option<&str>, engine: &Shared) {
-    let reply = if let Some(pw) = password
-        && !util::basic_auth_ok(header(&req, "authorization"), pw)
+/// Basic auth for everything; same-origin for every POST.
+async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    if let Some(pw) = &st.password
+        && !util::basic_auth_ok(hdr(req.headers(), header::AUTHORIZATION), pw)
     {
-        let r = Response::from_string("authentication required")
-            .with_status_code(401)
-            .with_header(h(
-                "WWW-Authenticate",
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                header::WWW_AUTHENTICATE,
                 "Basic realm=\"afrs\", charset=\"UTF-8\"",
-            ));
-        let _ = req.respond(r);
-        return;
-    } else {
-        route(&mut req, engine)
-    };
-    let mut r = Response::from_string(reply.body)
-        .with_status_code(reply.status)
-        .with_header(h("Content-Type", reply.content_type))
-        .with_header(h("X-Frame-Options", "DENY"))
-        .with_header(h("X-Content-Type-Options", "nosniff"))
-        .with_header(h("Referrer-Policy", "same-origin"))
-        .with_header(h(
-            "Content-Security-Policy",
-            "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; \
-form-action 'self'; frame-ancestors 'none'",
-        ))
-        .with_header(h("Cache-Control", "no-store"));
-    if let Some(loc) = reply.location {
-        r = r.with_header(h("Location", &loc));
+            )],
+            "authentication required",
+        )
+            .into_response();
     }
-    let _ = req.respond(r);
+    if req.method() == Method::POST && !same_origin(req.headers()) {
+        return text(StatusCode::FORBIDDEN, "cross-site request refused");
+    }
+    next.run(req).await
+}
+
+fn hdr(h: &HeaderMap, name: HeaderName) -> Option<&str> {
+    h.get(name).and_then(|v| v.to_str().ok())
 }
 
 /// Is a POST coming from one of our own pages? Browsers always send `Origin` on form posts.
-fn same_origin(req: &Request) -> bool {
-    let Some(host) = header(req, "host") else {
+fn same_origin(h: &HeaderMap) -> bool {
+    let Some(host) = hdr(h, header::HOST) else {
         return false;
     };
-    let from = header(req, "origin")
+    let from = hdr(h, header::ORIGIN)
         .filter(|o| *o != "null")
-        .or_else(|| header(req, "referer"));
+        .or_else(|| hdr(h, header::REFERER));
     from.and_then(util::url_host)
         .is_some_and(|o| o.eq_ignore_ascii_case(host))
 }
@@ -159,131 +177,256 @@ fn lock(engine: &Shared) -> MutexGuard<'_, Engine> {
     engine.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn route(req: &mut Request, engine: &Shared) -> Reply {
-    let url = req.url().to_string();
-    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let method = req.method().clone();
+/// Run `f` with the engine locked, on the blocking pool.
+async fn with_engine<R: Send + 'static>(
+    st: &AppState,
+    f: impl FnOnce(&mut Engine) -> R + Send + 'static,
+) -> R {
+    let engine = st.engine.clone();
+    tokio::task::spawn_blocking(move || f(&mut lock(&engine)))
+        .await
+        .expect("web handler panicked")
+}
 
-    match (&method, segs.as_slice()) {
-        (Method::Get | Method::Head, []) => {
-            let q = parse_form(query);
-            let e = lock(engine);
-            let list = api::item_list(e.review.items(), field(&q, "page"));
-            Reply::html(200, pages::queue(&list, field(&q, "msg")))
-        }
-        (Method::Get | Method::Head, ["api", "items"]) => {
-            let q = parse_form(query);
-            let e = lock(engine);
-            json(&api::item_list(e.review.items(), field(&q, "page")))
-        }
-        (Method::Get | Method::Head, ["api", "entries"]) => {
-            let q = parse_form(query);
-            let e = lock(engine);
-            match api::resolve_dir(&e, field(&q, "dir")) {
-                Some((dir, input)) => json(&api::entry_list(&e, &dir, &input, field(&q, "page"))),
-                None => Reply::json(
-                    404,
-                    r#"{"error":"not a folder inside a watch input"}"#.into(),
-                ),
-            }
-        }
-        (Method::Get | Method::Head, ["style.css"]) => {
-            Reply::asset(STYLE, "text/css; charset=utf-8")
-        }
-        (Method::Get | Method::Head, ["app.js"]) => {
-            Reply::asset(SCRIPT, "text/javascript; charset=utf-8")
-        }
-        (Method::Get | Method::Head, ["item", id]) => {
-            let Ok(id) = id.parse() else {
-                return Reply::html(404, pages::not_found());
-            };
-            let e = lock(engine);
-            match e.review.get(id) {
-                Some(it) => {
-                    let fix = pages::initial_fix(it);
-                    Reply::html(200, pages::item(it, e.item_output(it), &fix, None, None))
-                }
-                None => Reply::html(404, pages::not_found()),
-            }
-        }
-        (Method::Get | Method::Head, ["add"]) => {
-            let q = parse_form(query);
-            let e = lock(engine);
-            add_page(&e, field(&q, "dir"), field(&q, "page"), None)
-        }
-        (Method::Post, ["add"]) => {
-            if !same_origin(req) {
-                return Reply::text(403, "cross-site request refused");
-            }
-            let form = match read_form(req) {
-                Ok(f) => f,
-                Err(r) => return r,
-            };
-            let path = field(&form, "path").map(str::trim).unwrap_or_default();
-            let kind = field(&form, "kind").and_then(|k| k.parse().ok());
-            let mut e = lock(engine);
-            if path.is_empty() {
-                return add_page(&e, None, None, Some("Enter the path of a file or folder."));
-            }
-            match e.add_manual(std::path::Path::new(path), kind) {
-                Ok(id) => Reply::redirect(format!("/item/{id}")),
-                Err(err) => {
-                    let parent = std::path::Path::new(path)
-                        .parent()
-                        .map(|p| p.display().to_string());
-                    add_page(&e, parent.as_deref(), None, Some(&format!("{err:#}")))
-                }
-            }
-        }
-        (Method::Post, ["item", id, action]) => {
-            if !same_origin(req) {
-                return Reply::text(403, "cross-site request refused");
-            }
-            let Ok(id) = id.parse::<u64>() else {
-                return Reply::html(404, pages::not_found());
-            };
-            let form = match read_form(req) {
-                Ok(f) => f,
-                Err(r) => return r,
-            };
-            post(engine, id, action, &form)
-        }
-        (Method::Get | Method::Head, _) | (Method::Post, _) => Reply::html(404, pages::not_found()),
-        _ => Reply::text(405, "method not allowed"),
+fn html(status: StatusCode, body: Markup) -> Response {
+    (status, body).into_response()
+}
+
+fn ok(body: Markup) -> Response {
+    html(StatusCode::OK, body)
+}
+
+fn text(status: StatusCode, body: &'static str) -> Response {
+    (status, body).into_response()
+}
+
+fn json<T: serde::Serialize>(v: &T) -> Response {
+    match serde_json::to_string(v) {
+        Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "serialization failed"),
     }
 }
 
-fn read_form(req: &mut Request) -> Result<Vec<(String, String)>, Reply> {
-    let mut body = String::new();
-    if req
-        .as_reader()
-        .take(MAX_BODY)
-        .read_to_string(&mut body)
-        .is_err()
-    {
-        return Err(Reply::text(400, "unreadable request body"));
+fn json_error(status: StatusCode, msg: &str) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::json!({ "error": msg }).to_string(),
+    )
+        .into_response()
+}
+
+fn redirect(to: &str) -> Response {
+    Redirect::to(to).into_response()
+}
+
+/// 64-bit FNV-1a, usable in `const` context.
+const fn fnv1a(b: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut i = 0;
+    while i < b.len() {
+        h = (h ^ b[i] as u64).wrapping_mul(0x100000001b3);
+        i += 1;
     }
-    Ok(parse_form(&body))
+    h
+}
+
+/// URL of an asset with its content hash, for `<link>`/`<script>`.
+pub(crate) fn asset_url(name: &str) -> String {
+    let hash = if name == "app.js" {
+        SCRIPT_HASH
+    } else {
+        STYLE_HASH
+    };
+    format!("/{name}?v={hash:016x}")
+}
+
+/// A static asset: cacheable for a year (its URL changes with its content), with an ETag
+/// so a plain reload is answered with `304 Not Modified`.
+async fn asset(
+    headers: HeaderMap,
+    body: &'static str,
+    hash: u64,
+    content_type: &'static str,
+) -> Response {
+    let etag = format!("\"{hash:016x}\"");
+    let cache = [
+        (header::ETAG, etag.clone()),
+        (
+            header::CACHE_CONTROL,
+            "public, max-age=31536000, immutable".to_string(),
+        ),
+    ];
+    let fresh = hdr(&headers, header::IF_NONE_MATCH)
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"));
+    if fresh {
+        return (StatusCode::NOT_MODIFIED, cache).into_response();
+    }
+    (cache, [(header::CONTENT_TYPE, content_type)], body).into_response()
+}
+
+async fn fallback(method: Method) -> Response {
+    match method {
+        Method::GET | Method::HEAD | Method::POST => {
+            html(StatusCode::NOT_FOUND, pages::not_found())
+        }
+        _ => text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    }
+}
+
+fn query(q: Option<String>) -> Form {
+    parse_form(q.as_deref().unwrap_or_default())
+}
+
+async fn queue_page(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
+    let q = query(q);
+    with_engine(&st, move |e| {
+        let list = api::item_list(e.review.items(), field(&q, "page"));
+        ok(pages::queue(&list, field(&q, "msg")))
+    })
+    .await
+}
+
+async fn api_items(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
+    let q = query(q);
+    with_engine(&st, move |e| {
+        json(&api::item_list(e.review.items(), field(&q, "page")))
+    })
+    .await
+}
+
+async fn api_entries(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
+    let q = query(q);
+    with_engine(&st, move |e| match api::resolve_dir(e, field(&q, "dir")) {
+        Some((dir, input)) => json(&api::entry_list(e, &dir, &input, field(&q, "page"))),
+        None => json_error(StatusCode::NOT_FOUND, "not a folder inside a watch input"),
+    })
+    .await
+}
+
+async fn api_history(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
+    let q = query(q);
+    with_engine(&st, move |e| {
+        json(&api::history_list(e.journal.entries(), field(&q, "page")))
+    })
+    .await
+}
+
+async fn item_page(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> Response {
+    let Ok(id) = id.parse::<u64>() else {
+        return html(StatusCode::NOT_FOUND, pages::not_found());
+    };
+    with_engine(&st, move |e| match e.review.get(id) {
+        Some(it) => {
+            let fix = pages::initial_fix(it);
+            ok(pages::item(it, e.item_output(it), &fix, None, None))
+        }
+        None => html(StatusCode::NOT_FOUND, pages::not_found()),
+    })
+    .await
+}
+
+async fn add_get(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
+    let q = query(q);
+    with_engine(&st, move |e| {
+        add_page(e, field(&q, "dir"), field(&q, "page"), None)
+    })
+    .await
+}
+
+async fn add_post(State(st): State<AppState>, body: String) -> Response {
+    let form = parse_form(&body);
+    with_engine(&st, move |e| {
+        let path = field(&form, "path").map(str::trim).unwrap_or_default();
+        let kind = field(&form, "kind").and_then(|k| k.parse().ok());
+        if path.is_empty() {
+            return add_page(e, None, None, Some("Enter the path of a file or folder."));
+        }
+        match e.add_manual(std::path::Path::new(path), kind) {
+            Ok(id) => redirect(&format!("/item/{id}")),
+            Err(err) => {
+                let parent = std::path::Path::new(path)
+                    .parent()
+                    .map(|p| p.display().to_string());
+                add_page(e, parent.as_deref(), None, Some(&format!("{err:#}")))
+            }
+        }
+    })
+    .await
 }
 
 /// `GET /add`: the watch folders, or one page of a folder inside a watch input (`dir`).
 /// Paths outside the watch inputs are never listed.
-fn add_page(e: &Engine, dir: Option<&str>, page: Option<&str>, error: Option<&str>) -> Reply {
+fn add_page(e: &Engine, dir: Option<&str>, page: Option<&str>, error: Option<&str>) -> Response {
     let watches: Vec<_> = e
         .watch_folders()
         .map(|(i, o, k)| (i.to_path_buf(), o.to_path_buf(), k))
         .collect();
     let list = api::resolve_dir(e, dir).map(|(d, input)| api::entry_list(e, &d, &input, page));
-    let status = if error.is_some() { 422 } else { 200 };
-    Reply::html(status, pages::add(&watches, list.as_ref(), error))
+    let status = if error.is_some() {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::OK
+    };
+    html(status, pages::add(&watches, list.as_ref(), error))
 }
 
-fn json<T: serde::Serialize>(v: &T) -> Reply {
-    match serde_json::to_string(v) {
-        Ok(body) => Reply::json(200, body),
-        Err(_) => Reply::json(500, r#"{"error":"serialization failed"}"#.into()),
-    }
+async fn history_page(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
+    let q = query(q);
+    with_engine(&st, move |e| {
+        let list = api::history_list(e.journal.entries(), field(&q, "page"));
+        ok(pages::history(&list, field(&q, "msg"), None))
+    })
+    .await
+}
+
+async fn history_undo(
+    State(st): State<AppState>,
+    UrlPath(batch): UrlPath<String>,
+    body: String,
+) -> Response {
+    let Ok(batch) = batch.parse::<u64>() else {
+        return html(StatusCode::NOT_FOUND, pages::not_found());
+    };
+    let form = parse_form(&body);
+    with_engine(&st, move |e| {
+        let exec = e.executor().clone();
+        let page = page_param(&form);
+        match e.journal.undo_batch(batch, &exec) {
+            Ok(undone) if undone.is_empty() => redirect(&format!(
+                "/history?{page}msg={}",
+                url_encode("Nothing to undo")
+            )),
+            Ok(undone) => redirect(&format!(
+                "/history?{page}msg={}",
+                url_encode(&format!(
+                    "Undid {} operation{}",
+                    undone.len(),
+                    if undone.len() == 1 { "" } else { "s" }
+                ))
+            )),
+            Err(err) => {
+                let list = api::history_list(e.journal.entries(), field(&form, "page"));
+                html(
+                    StatusCode::CONFLICT,
+                    pages::history(&list, None, Some(&format!("{err:#}"))),
+                )
+            }
+        }
+    })
+    .await
+}
+
+async fn item_post(
+    State(st): State<AppState>,
+    UrlPath((id, action)): UrlPath<(String, String)>,
+    body: String,
+) -> Response {
+    let Ok(id) = id.parse::<u64>() else {
+        return html(StatusCode::NOT_FOUND, pages::not_found());
+    };
+    let form = parse_form(&body);
+    with_engine(&st, move |e| item_action(e, id, &action, &form)).await
 }
 
 fn fix_from(form: &[(String, String)], default_kind: crate::config::Kind) -> Fix {
@@ -315,20 +458,23 @@ fn fix_from(form: &[(String, String)], default_kind: crate::config::Kind) -> Fix
     }
 }
 
-/// Back to the list, on the page the form came from (if any).
-fn back(form: &[(String, String)], msg: &str) -> Reply {
-    let page = field(form, "page")
+/// `page=N&` for the list page a form came from (empty for the first page).
+fn page_param(form: &[(String, String)]) -> String {
+    field(form, "page")
         .and_then(|p| p.trim().parse::<usize>().ok())
         .filter(|&p| p > 1)
         .map(|p| format!("page={p}&"))
-        .unwrap_or_default();
-    Reply::redirect(format!("/?{page}msg={}", url_encode(msg)))
+        .unwrap_or_default()
 }
 
-fn post(engine: &Shared, id: u64, action: &str, form: &[(String, String)]) -> Reply {
-    let mut e = lock(engine);
+/// Back to the list, on the page the form came from (if any).
+fn back(form: &[(String, String)], msg: &str) -> Response {
+    redirect(&format!("/?{}msg={}", page_param(form), url_encode(msg)))
+}
+
+fn item_action(e: &mut Engine, id: u64, action: &str, form: &[(String, String)]) -> Response {
     let Some(item) = e.review.get(id).cloned() else {
-        return Reply::html(404, pages::not_found());
+        return html(StatusCode::NOT_FOUND, pages::not_found());
     };
     let fix = fix_from(form, item.kind);
     let name = item
@@ -336,33 +482,31 @@ fn post(engine: &Shared, id: u64, action: &str, form: &[(String, String)]) -> Re
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let output = e.item_output(&item).map(|p| p.to_path_buf());
+    let form_page = |status: StatusCode, fix: &Fix, msg: &str| {
+        html(
+            status,
+            pages::item(&item, output.as_deref(), fix, None, Some(msg)),
+        )
+    };
     match action {
-        "preview" => {
-            let output = e.item_output(&item).map(|p| p.to_path_buf());
-            match e.preview(id, &fix) {
-                Ok(plan) => {
-                    // Show what the lookup filled in, so Apply submits exactly what was seen.
-                    let shown = Fix {
-                        vars: plan.vars.clone().into_iter().collect(),
-                        ..fix
-                    };
-                    Reply::html(
-                        200,
-                        pages::item(&item, output.as_deref(), &shown, Some(&plan), None),
-                    )
-                }
-                Err(err) => Reply::html(
-                    422,
-                    pages::item(
-                        &item,
-                        output.as_deref(),
-                        &fix,
-                        None,
-                        Some(&format!("{err:#}")),
-                    ),
-                ),
+        "preview" => match e.preview(id, &fix) {
+            Ok(plan) => {
+                // Show what the lookup filled in, so Apply submits exactly what was seen.
+                let shown = Fix {
+                    vars: plan.vars.clone().into_iter().collect(),
+                    ..fix
+                };
+                ok(pages::item(
+                    &item,
+                    output.as_deref(),
+                    &shown,
+                    Some(&plan),
+                    None,
+                ))
             }
-        }
+            Err(err) => form_page(StatusCode::UNPROCESSABLE_ENTITY, &fix, &format!("{err:#}")),
+        },
         "apply" => match e.apply(id, &fix) {
             Ok(events) => {
                 if e.review.get(id).is_none() {
@@ -373,7 +517,7 @@ fn post(engine: &Shared, id: u64, action: &str, form: &[(String, String)]) -> Re
                             _ => None,
                         })
                         .map(|d| {
-                            let out = e.item_output(&item).unwrap_or(std::path::Path::new(""));
+                            let out = output.as_deref().unwrap_or(std::path::Path::new(""));
                             format!(" → {}", d.strip_prefix(out).unwrap_or(&d).display())
                         })
                         .unwrap_or_default();
@@ -392,26 +536,13 @@ fn post(engine: &Shared, id: u64, action: &str, form: &[(String, String)]) -> Re
                         _ => None,
                     })
                     .collect();
-                let output = e.item_output(&item).map(|p| p.to_path_buf());
-                let msg = format!("Not placed: {}", why.join("; "));
-                Reply::html(
-                    409,
-                    pages::item(&item, output.as_deref(), &fix, None, Some(&msg)),
+                form_page(
+                    StatusCode::CONFLICT,
+                    &fix,
+                    &format!("Not placed: {}", why.join("; ")),
                 )
             }
-            Err(err) => {
-                let output = e.item_output(&item).map(|p| p.to_path_buf());
-                Reply::html(
-                    422,
-                    pages::item(
-                        &item,
-                        output.as_deref(),
-                        &fix,
-                        None,
-                        Some(&format!("{err:#}")),
-                    ),
-                )
-            }
+            Err(err) => form_page(StatusCode::UNPROCESSABLE_ENTITY, &fix, &format!("{err:#}")),
         },
         "retry" => match e.retry(id) {
             Ok(report) if report.held() > 0 => {
@@ -429,6 +560,6 @@ fn post(engine: &Shared, id: u64, action: &str, form: &[(String, String)]) -> Re
             Ok(()) => back(form, &format!("Dismissed {name}")),
             Err(err) => back(form, &format!("{name}: {err:#}")),
         },
-        _ => Reply::html(404, pages::not_found()),
+        _ => html(StatusCode::NOT_FOUND, pages::not_found()),
     }
 }

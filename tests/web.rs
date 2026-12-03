@@ -99,6 +99,20 @@ fn list_preview_apply() {
     assert!(html.contains("Nothing needs attention"), "{html}");
     let (st, _) = get(addr, &format!("/item/{id}"), None);
     assert_eq!(st, 404);
+
+    // The placement shows up in the history, and can be undone from there.
+    let (st, html) = get(addr, "/history", None);
+    assert_eq!(st, 200);
+    assert!(html.contains("Fixed Show - S02E05.mkv"), "{html}");
+    let batch = engine.lock().unwrap().journal.entries()[0].batch;
+    let (st, _, _) = post(addr, &format!("/history/{batch}/undo"), None, "");
+    assert_eq!(st, 403, "undo is a POST like the others: same-origin only");
+    let (st, _, loc) = post(addr, &format!("/history/{batch}/undo"), Some(&origin), "");
+    assert_eq!(st, 303);
+    assert!(loc.starts_with("/history?msg=Undid"), "{loc}");
+    assert!(s.library().is_empty(), "{:?}", s.library());
+    let (_, html) = get(addr, "/history", None);
+    assert!(html.contains("Nothing placed yet"), "{html}");
 }
 
 #[test]
@@ -347,5 +361,60 @@ fn script_is_served_and_allowed() {
     let (_, _, csp, html) = get_with_headers(addr, "/");
     assert!(csp.contains("script-src 'self'"), "{csp}");
     assert!(csp.contains("default-src 'none'"), "{csp}");
-    assert!(html.contains("<script src=\"/app.js\" defer>"), "{html}");
+    // Assets are linked by content hash, so they can be cached for good.
+    let src = html
+        .split("<script src=\"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .unwrap();
+    assert!(src.starts_with("/app.js?v="), "{html}");
+}
+
+/// A raw HTTP/1.1 GET, to see exactly what goes over the wire.
+fn raw_get(addr: SocketAddr, path: &str, extra: &str) -> (String, Vec<u8>) {
+    use std::io::{Read, Write};
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        c,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{extra}\r\n"
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    c.read_to_end(&mut buf).unwrap();
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+    (head, buf[end + 4..].to_vec())
+}
+
+#[test]
+fn assets_are_cached_and_responses_compressed() {
+    let s = Sandbox::new();
+    let (addr, _) = start(&s, None);
+    let (head, _) = raw_get(addr, "/style.css?v=x", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(
+        head.contains("cache-control: public, max-age=31536000, immutable"),
+        "{head}"
+    );
+    assert!(head.contains("x-content-type-options: nosniff"), "{head}");
+    let etag = head
+        .lines()
+        .find_map(|l| l.strip_prefix("etag: "))
+        .unwrap()
+        .to_string();
+    let (head, body) = raw_get(addr, "/style.css", &format!("If-None-Match: {etag}\r\n"));
+    assert!(head.starts_with("http/1.1 304"), "{head}");
+    assert!(body.is_empty());
+
+    // Pages stay uncached; they and the assets are gzipped when the browser accepts it.
+    let (head, body) = raw_get(addr, "/", "Accept-Encoding: gzip\r\n");
+    assert!(head.contains("cache-control: no-store"), "{head}");
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+    // Chunked: skip the first chunk-size line.
+    let start = body.windows(2).position(|w| w == b"\r\n").unwrap() + 2;
+    assert_eq!(&body[start..start + 2], [0x1f, 0x8b], "gzip magic");
+    let (head, _) = raw_get(addr, "/app.js", "Accept-Encoding: gzip\r\n");
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+    let (head, _) = raw_get(addr, "/", "");
+    assert!(!head.contains("content-encoding"), "{head}");
 }

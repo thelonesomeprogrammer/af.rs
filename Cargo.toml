@@ -33,7 +33,11 @@ tracing = "0.1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "json", "gzip"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
-tiny_http = "0.12"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+maud = { version = "0.27", features = ["axum"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+tower-http = { version = "0.6", features = ["set-header", "compression-gzip"] }
 
 [dev-dependencies]
 insta = "1"
@@ -48,3 +52,4 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+

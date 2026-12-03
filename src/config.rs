@@ -39,16 +39,33 @@ pub struct General {
     pub conflict: Conflict,
     /// When a hardlink fails because source and destination are on different filesystems, copy instead.
     pub fallback_copy: bool,
-    /// Append-only operation journal (used for undo and to avoid processing a file twice).
+    /// SQLite database file holding the journal, the review queue and
+    /// the metadata and scan caches. Default: `afrs.db` next to `journal`
+    /// (`/config/afrs.db`).
+    pub database: Option<PathBuf>,
+    /// Legacy append-only journal file. Imported into the database once, then renamed to
+    /// `*.imported`. Its folder is also the default location of the database.
     pub journal: PathBuf,
-    /// Directory for cached metadata lookups.
+    /// Legacy metadata cache folder, imported into the database once.
     pub cache_dir: PathBuf,
     /// What to do with a file that cannot be identified with confidence: `hold` it for review
     /// in the web UI, or `place` it under the name parsed from the file. Defaults to `hold`
     /// when the web UI is enabled and `place` otherwise.
     pub uncertain: Option<Uncertain>,
-    /// Files waiting for review (held units and dismissed files).
+    /// Legacy review queue file, imported into the database once.
     pub review_file: PathBuf,
+}
+
+impl General {
+    /// Where the database lives: `database`, or `afrs.db` next to the journal.
+    pub fn database_path(&self) -> PathBuf {
+        self.database.clone().unwrap_or_else(|| {
+            self.journal
+                .parent()
+                .unwrap_or(std::path::Path::new(""))
+                .join("afrs.db")
+        })
+    }
 }
 
 impl Default for General {
@@ -60,6 +77,7 @@ impl Default for General {
             action: Action::Hardlink,
             conflict: Conflict::Skip,
             fallback_copy: true,
+            database: None,
             journal: PathBuf::from("/config/journal.jsonl"),
             cache_dir: PathBuf::from("/config/cache"),
             uncertain: None,
@@ -301,6 +319,9 @@ impl Config {
         }
         if let Some(v) = get("AF_FALLBACK_COPY") {
             self.general.fallback_copy = boolean("AF_FALLBACK_COPY", v)?;
+        }
+        if let Some(v) = get("AF_DATABASE") {
+            self.general.database = Some(v.into());
         }
         if let Some(v) = get("AF_JOURNAL") {
             self.general.journal = v.into();

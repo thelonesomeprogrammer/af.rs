@@ -75,12 +75,6 @@ fn log_of(mut child: Child, log: std::sync::mpsc::Receiver<String>) -> String {
     log.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
 }
 
-fn journal_lines(s: &Sandbox) -> usize {
-    std::fs::read_to_string(s.journal())
-        .map(|t| t.lines().count())
-        .unwrap_or(0)
-}
-
 #[test]
 fn processes_after_writes_settle_exactly_once() {
     let s = Sandbox::new();
@@ -137,10 +131,11 @@ fn processes_after_writes_settle_exactly_once() {
         s.library()
     );
     std::thread::sleep(Duration::from_millis(2500));
-    assert_eq!(journal_lines(&s), 2, "each file is processed exactly once");
 
     let took = sigterm(&mut child);
     assert!(took < Duration::from_secs(2), "SIGTERM took {took:?}");
+    // The daemon released the database on exit, so it can be read here.
+    assert_eq!(s.journal_len(), 2, "each file is processed exactly once");
 }
 
 #[test]

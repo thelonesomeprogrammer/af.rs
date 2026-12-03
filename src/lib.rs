@@ -14,6 +14,7 @@ pub mod meta;
 pub mod parse;
 pub mod pipeline;
 pub mod review;
+pub mod store;
 pub mod template;
 pub mod watcher;
 pub mod web;
