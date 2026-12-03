@@ -10,7 +10,7 @@
 - **Generic files:** you write a regex and a naming template.
 - **Subtitles and extras:** `.srt` files (with their `.en`/`.forced` tags), release `Subs/` folders, `.nfo` files and posters follow their main file.
 - **Safe:** nothing is touched until a download has settled. Writes are atomic (temp file plus rename). A journal remembers every operation, so files are never processed twice and `afrs undo` (or the History page) reverts whole batches.
-- **Self-contained:** one static binary (about 60 MB, an embedded database included) in a `scratch` image, using about 50 MB of RAM while idle; the database's caches are capped at 16 MiB each. An optional [review UI](#review-ui) is there for the rare file it cannot identify by itself.
+- **Small:** one static binary of about 11 MB (SQLite included) in a `scratch` image, using about 16 MB of RAM. An optional [review UI](#review-ui) is there for the rare file it cannot identify by itself.
 
 ## Quick start
 
@@ -49,34 +49,33 @@ docker compose run --rm afrs run --action test
 
 ### State and caching
 
-Everything `afrs` must remember across restarts lives in one embedded [SurrealDB](https://surrealdb.com) database, a folder at `/config/afrs.db` (SurrealKV engine, pure Rust, nothing to run next to it):
+Everything `afrs` must remember across restarts lives in one [SQLite](https://sqlite.org) database file, `/config/afrs.db` (compiled into the binary, nothing to run next to it):
 
 - the **journal** (undo history, and the "already processed" check);
 - the **review queue** and dismissed files;
 - the **metadata cache** (provider responses, for `cache_ttl_hours`; expired entries are pruned at start);
 - the **audiobook scan cache**: whether an mp3 folder is a book or music needs its tags and play times, so the answer is kept until the files change. A restart no longer re-reads every music folder.
 
-Saving is write-behind: placing a file only queues its journal entry, and a writer thread commits everything queued as one transaction (a bulk insert per table), flushed to disk on every commit. Web actions and CLI commands wait for their changes to be saved before they answer, and a clean stop saves everything; a crash can lose only the few milliseconds of changes still queued (the old JSON journal was never flushed to disk at all). `AF_DB_SYNC` sets when the database flushes: `every` commit (default), an interval such as `1s`, or `never`. The database's storage thread pool defaults to 4 workers; set `SURREAL_KVS_THREADPOOL_SIZE` to change it. The database is locked by one process: while the daemon runs, `afrs undo`, `afrs run` and `afrs import` refuse to start (dry runs with `--action test` still work, without the saved history). Use the web UI's **History** page to undo, or stop the daemon first.
+Every change is a transaction, so a crash never leaves half an operation behind. The database runs in WAL mode: `afrs undo`, `afrs run` and `afrs import` work while the daemon is running (so does the web UI's **History** page). By default (`AF_DB_SYNC` unset) a commit survives a crash of `afrs`, and a power cut can lose only the last few; `AF_DB_SYNC=every` flushes every commit to disk, which makes bulk placement several times slower.
 
 Upgrading from a version that used `journal.jsonl`, `review.json` and `cache/`: they are imported into the new database on first start and renamed to `*.imported`.
 
 ### Performance
 
-Measured on one 4-core machine, release builds (glibc), the last version with JSON files vs this one:
+Medians of three runs on one 4-core machine, release builds: the last version with JSON files and tiny_http vs this one.
 
-| | JSON files + tiny_http | SurrealDB + axum |
+| | JSON files + tiny_http | SQLite + axum |
 | --- | --- | --- |
-| Place 2 000 files (`afrs run`) | 0.55 s | 0.32 s |
-| First start with a 20 000-entry journal (one-time import) | 0.05 s | 0.7 s |
-| Start with a 20 000-entry journal | 0.04 s | 0.2 s |
-| Review UI, 1 client | 23 req/s, 44 ms each | ~3 000–4 300 req/s, under 0.5 ms each |
-| Review UI, 32 clients | 200–650 req/s | 7 500–13 500 req/s |
+| Place 2 000 files (`afrs run`) | 0.07 s | 0.17 s |
+| `afrs run` with nothing new (2 000 placed files) | 0.02 s | 0.02 s |
+| Start with a 20 000-entry journal | 0.03 s | 0.04 s |
+| One-time import of a 20 000-entry `journal.jsonl` | | 0.24 s |
+| Review UI, 1 client | 23 req/s, ~44 ms each | 3 200–5 100 req/s, under 0.5 ms each |
+| Review UI, 32 clients | 180–680 req/s | 9 900–15 400 req/s |
 | Restart with music in the inputs | re-reads every music folder's tags | answered from the scan cache |
-| Binary / idle RSS | 6.4 MB / 9 MB | 59 MB / 47 MB |
+| Binary / RSS after a web load test | 6.4 MB / 9 MB | 11 MB / 16 MB |
 
-The embedded database costs memory and a fixed ~0.2 s to open; in return writes are transactional, caches survive restarts, and the web UI no longer waits ~40 ms on every request. The Docker image (static musl) uses [mimalloc](https://github.com/microsoft/mimalloc), since musl's own allocator is slow with many threads.
-
-SurrealDB's embedded engine always compiles in its full feature set (geo, full-text and vector search, CJK tokenizer, HTML sanitizer, object storage, ...): `surrealdb-engine-local` enables them unconditionally, so they cannot be switched off from `afrs`. Our own dependencies only enable the features they use.
+The old web server stalled about 40 ms on every request; axum answers in well under a millisecond. Placing files costs a little more than appending to a JSON file, in exchange for transactional writes and caches that survive restarts. (An embedded SurrealDB was tried first: it was no faster than SQLite on any of these, while making the binary 59 MB, using 50–85 MB of RAM, taking 0.2 s to open and locking out the CLI while the daemon ran.)
 
 ## Configuration
 
@@ -109,7 +108,7 @@ kind = "tv"                # auto | tv | movie | ebook | audiobook | generic
 | `AF_SETTLE_SECS`, `AF_SCAN_INTERVAL_SECS`, `AF_INOTIFY` | `general.*` |
 | `AF_ACTION`, `AF_CONFLICT`, `AF_FALLBACK_COPY` | `general.*` |
 | `AF_DATABASE` | `general.database` (default: `afrs.db` next to the journal) |
-| `AF_DB_SYNC` | when the database flushes to disk: `every` (default), `1s`, `never` |
+| `AF_DB_SYNC` | `every`: flush every database commit to disk (default: let SQLite's WAL batch them) |
 | `AF_JOURNAL`, `AF_CACHE_DIR` | `general.*` (legacy files, imported once) |
 | `AF_TMDB_API_KEY`, `AF_TMDB_URL`, `AF_LANGUAGE`, `AF_BOOKS_URL`, `AF_CACHE_TTL_HOURS` | `metadata.*` |
 | `AF_INPUT` + `AF_OUTPUT` (+ `AF_KIND`, `AF_MATCH`, `AF_FORMAT`) | adds one watch folder |

@@ -68,7 +68,7 @@ pub fn spawn(
         // Handlers run on the blocking pool behind the engine mutex: one worker is plenty.
         .worker_threads(1)
         // Handlers queue on the engine mutex anyway: more blocking threads would only idle
-        // (tokio's default allows 512, each with its own allocator caches).
+        // (tokio's default allows 512).
         .max_blocking_threads(4)
         .thread_name("web")
         .enable_all()
@@ -392,11 +392,7 @@ async fn history_undo(
     with_engine(&st, move |e| {
         let exec = e.executor().clone();
         let page = page_param(&form);
-        match e
-            .journal
-            .undo_batch(batch, &exec)
-            .and_then(|u| e.flush().map(|()| u))
-        {
+        match e.journal.undo_batch(batch, &exec) {
             Ok(undone) if undone.is_empty() => redirect(&format!(
                 "/history?{page}msg={}",
                 url_encode("Nothing to undo")

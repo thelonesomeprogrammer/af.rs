@@ -31,7 +31,7 @@ impl Sandbox {
     pub fn journal(&self) -> PathBuf {
         self.root().join("config/journal.jsonl")
     }
-    /// The database folder (default: `afrs.db` next to the journal).
+    /// The database file (default: `afrs.db` next to the journal).
     pub fn database(&self) -> PathBuf {
         self.root().join("config/afrs.db")
     }

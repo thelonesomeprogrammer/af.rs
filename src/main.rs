@@ -10,12 +10,6 @@ use afrs::journal::Undone;
 use afrs::meta::Lookup;
 use afrs::pipeline::{Engine, EventResult, Fix, Report};
 
-/// musl's allocator (the static Docker image) is slow under the multithreaded load of the
-/// database and the web server; mimalloc is much faster there. glibc's is fine and leaner.
-#[cfg(target_env = "musl")]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 fn print_report(report: &Report) {
     for ev in &report.events {
         let src = ev.src.display();
@@ -198,7 +192,6 @@ fn run(cli: Cli) -> Result<()> {
                 engine.run_paths(paths)?
             };
             print_report(&report);
-            engine.flush()?;
             if report.errors() > 0 {
                 anyhow::bail!("{} file(s) failed", report.errors());
             }
@@ -263,10 +256,8 @@ fn run(cli: Cli) -> Result<()> {
             let cfg = load_config(&cli)?;
             let exec = afrs::action::Executor::new(cfg.general.fallback_copy);
             let store = std::sync::Arc::new(afrs::store::Store::for_config(&cfg.general, true)?);
-            let mut journal = afrs::journal::Journal::open(store.clone(), true)?;
-            let undone = journal.undo(*last, &exec);
-            store.flush()?;
-            let undone = undone?;
+            let mut journal = afrs::journal::Journal::open(store, true)?;
+            let undone = journal.undo(*last, &exec)?;
             if undone.is_empty() {
                 println!("nothing to undo");
             }
@@ -306,12 +297,6 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    // SurrealDB's storage thread pool defaults to 16 workers, sized for a database server.
-    // afrs runs a few small queries at a time: use its minimum unless set explicitly.
-    if std::env::var_os("SURREAL_KVS_THREADPOOL_SIZE").is_none() {
-        // SAFETY: nothing else runs yet; no other thread can read the environment.
-        unsafe { std::env::set_var("SURREAL_KVS_THREADPOOL_SIZE", "4") };
-    }
     let cli = Cli::parse();
     init_logging(cli.verbose);
     match run(cli) {

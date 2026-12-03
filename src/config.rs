@@ -39,7 +39,7 @@ pub struct General {
     pub conflict: Conflict,
     /// When a hardlink fails because source and destination are on different filesystems, copy instead.
     pub fallback_copy: bool,
-    /// Database folder (SurrealDB, SurrealKV engine) holding the journal, the review queue and
+    /// SQLite database file holding the journal, the review queue and
     /// the metadata and scan caches. Default: `afrs.db` next to `journal`
     /// (`/config/afrs.db`).
     pub database: Option<PathBuf>,
