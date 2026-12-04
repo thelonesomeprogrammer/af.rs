@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -65,8 +65,8 @@ struct Pending {
 }
 
 pub struct Daemon {
-    /// Shared with the web UI, which takes the lock to apply fixes.
-    engine: Arc<Mutex<Engine>>,
+    /// Shared with the web UI.
+    engine: Arc<Engine>,
     inputs: Vec<PathBuf>,
     settle: Duration,
     scan_every: Option<Duration>,
@@ -76,20 +76,18 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    pub fn new(engine: Arc<Mutex<Engine>>, stop: Arc<AtomicBool>) -> Result<Self> {
-        let guard = engine.lock().unwrap_or_else(|e| e.into_inner());
-        let g = &guard.cfg.general;
+    pub fn new(engine: Arc<Engine>, stop: Arc<AtomicBool>) -> Result<Self> {
+        let g = &engine.cfg.general;
         let settle = Duration::from_secs(g.settle_secs);
         let scan_every =
             (g.scan_interval_secs > 0).then(|| Duration::from_secs(g.scan_interval_secs));
         let use_inotify = g.inotify;
-        let inputs = guard
+        let inputs = engine
             .cfg
             .watch
             .iter()
             .map(|w| std::path::absolute(&w.input))
             .collect::<std::io::Result<Vec<_>>>()?;
-        drop(guard);
         Ok(Self {
             engine,
             inputs,
@@ -242,8 +240,9 @@ impl Daemon {
                 if self.stop.load(Ordering::SeqCst) {
                     break;
                 }
-                let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
-                match engine.run_paths(std::slice::from_ref(&unit)) {
+                // No lock here: the engine locks its journal and review queue only briefly,
+                // so the web UI stays responsive while units are processed.
+                match self.engine.run_paths(std::slice::from_ref(&unit)) {
                     Ok(report) => log_report(&report),
                     Err(e) => tracing::error!("{}: {e:#}", unit.display()),
                 }

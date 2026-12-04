@@ -32,7 +32,7 @@ fn import_a_book_with_my_own_data() {
     let s = Sandbox::new();
     books_config(&s);
     let f = s.file("scan_0042.pdf", b"pdf");
-    let mut e = engine(&s);
+    let e = engine(&s);
     let fix = Fix {
         kind: Kind::Ebook,
         vars: vars(&[
@@ -62,7 +62,7 @@ fn import_releases_a_held_item_and_rejects_outside_paths() {
         "[metadata]\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"tv\"\n",
     );
     let f = s.file("random_video.mkv", b"1");
-    let mut e = engine(&s);
+    let e = engine(&s);
     assert_eq!(e.run_all().held(), 1);
     let fix = Fix {
         kind: Kind::Movie,
@@ -70,7 +70,7 @@ fn import_releases_a_held_item_and_rejects_outside_paths() {
         ..Default::default()
     };
     e.import(&f, &fix).unwrap();
-    assert!(e.review.items().is_empty());
+    assert!(e.review().items().is_empty());
     assert_eq!(s.library(), ["Home Movie (1999)/Home Movie (1999).mkv"]);
 
     let outside = s.root().join("elsewhere.mkv");
@@ -93,9 +93,9 @@ fn added_item_waits_in_the_queue_and_is_fixed_like_a_held_one() {
     books_config(&s);
     // Identified fine automatically, but the user wants different data.
     let f = s.file("Some Author - Some Title.epub", b"not really an epub");
-    let mut e = engine(&s);
+    let e = engine(&s);
     let id = e.add_manual(&f, None).unwrap();
-    let item = e.review.get(id).unwrap().clone();
+    let item = e.review().get(id).unwrap().clone();
     assert_eq!(item.reason, HoldReason::Manual);
     assert_eq!(item.kind, Kind::Ebook);
     assert_eq!(
@@ -114,7 +114,7 @@ fn added_item_waits_in_the_queue_and_is_fixed_like_a_held_one() {
         ..Default::default()
     };
     e.apply(id, &fix).unwrap();
-    assert!(e.review.items().is_empty());
+    assert!(e.review().items().is_empty());
     assert_eq!(s.library(), ["Real Author/Real Title.epub"]);
 }
 
@@ -123,10 +123,10 @@ fn cancelling_an_added_item_does_not_dismiss_the_file() {
     let s = Sandbox::new();
     books_config(&s);
     let f = s.file("Some Author - Some Title.epub", b"x");
-    let mut e = engine(&s);
+    let e = engine(&s);
     let id = e.add_manual(&f, None).unwrap();
     e.dismiss(id).unwrap();
-    assert!(e.review.items().is_empty());
+    assert!(e.review().items().is_empty());
     let r = e.run_all();
     assert_eq!(r.done(), 1, "back to automatic processing: {r:?}");
 }
@@ -139,9 +139,9 @@ fn a_folder_is_imported_as_one_unit() {
     s.file("rip/disc1/track02.mp3", b"2");
     s.file("rip/cover.jpg", b"3");
     s.file("rip/track.mp3.part", b"partial");
-    let mut e = engine(&s);
+    let e = engine(&s);
     let id = e.add_manual(&s.input().join("rip"), None).unwrap();
-    let item = e.review.get(id).unwrap().clone();
+    let item = e.review().get(id).unwrap().clone();
     assert!(item.book_dir);
     assert_eq!(item.files.len(), 3);
     assert_eq!(item.kind, Kind::Audiobook);

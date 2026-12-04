@@ -190,13 +190,14 @@ pub fn entry_list(e: &Engine, dir: &Path, input: &Path, page: Option<&str>) -> E
 
 fn file_status(e: &Engine, p: &Path) -> Option<String> {
     let fp = crate::journal::fingerprint(p)?;
-    if let Some(prev) = e.journal.already_processed(p, fp) {
+    if let Some(prev) = e.journal().already_processed(p, fp) {
         return Some(format!("placed at {}", prev.dst.display()));
     }
-    if let Some(item) = e.review.held(p, fp) {
+    let review = e.review();
+    if let Some(item) = review.held(p, fp) {
         return Some(format!("waiting for review: {}", item.reason));
     }
-    if e.review.is_dismissed(p, fp) {
+    if review.is_dismissed(p, fp) {
         return Some("dismissed".into());
     }
     None

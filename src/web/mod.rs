@@ -3,8 +3,9 @@
 //! needs to open it.
 //!
 //! An [axum] server on its own thread and tokio runtime; pages are rendered on the server with
-//! Maud ([`pages`]). It shares the [`Engine`] with the daemon through a mutex; handlers lock it
-//! on the blocking pool, since the engine does file and network I/O. Every request is checked
+//! Maud ([`pages`]). It shares the [`Engine`] with the daemon. The engine locks only its journal
+//! and review queue, and only briefly, so pages are served while the daemon works. Handlers
+//! run on the blocking pool, since the engine does file and network I/O. Every request is checked
 //! for the optional basic-auth password, and every POST must come from a page of this same
 //! host (`Origin`/`Referer`), which stops cross-site form posts.
 
@@ -13,7 +14,7 @@ mod pages;
 pub mod util;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
@@ -41,7 +42,7 @@ const MAX_BODY: usize = 1 << 20;
 const CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; \
 form-action 'self'; frame-ancestors 'none'";
 
-type Shared = Arc<Mutex<Engine>>;
+type Shared = Arc<Engine>;
 type Form = Vec<(String, String)>;
 
 #[derive(Clone)]
@@ -65,11 +66,11 @@ pub fn spawn(
         password: password.map(Arc::from),
     });
     let rt = tokio::runtime::Builder::new_multi_thread()
-        // Handlers run on the blocking pool behind the engine mutex: one worker is plenty.
+        // Handlers run on the blocking pool: one worker is plenty.
         .worker_threads(1)
-        // Handlers queue on the engine mutex anyway: more blocking threads would only idle
-        // (tokio's default allows 512).
-        .max_blocking_threads(4)
+        // Enough for a few slow requests (a preview with an online lookup) without blocking
+        // the rest; tokio's default allows 512.
+        .max_blocking_threads(16)
         .thread_name("web")
         .enable_all()
         .build()
@@ -173,17 +174,13 @@ fn same_origin(h: &HeaderMap) -> bool {
         .is_some_and(|o| o.eq_ignore_ascii_case(host))
 }
 
-fn lock(engine: &Shared) -> MutexGuard<'_, Engine> {
-    engine.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Run `f` with the engine locked, on the blocking pool.
+/// Run `f` with the engine on the blocking pool.
 async fn with_engine<R: Send + 'static>(
     st: &AppState,
-    f: impl FnOnce(&mut Engine) -> R + Send + 'static,
+    f: impl FnOnce(&Engine) -> R + Send + 'static,
 ) -> R {
     let engine = st.engine.clone();
-    tokio::task::spawn_blocking(move || f(&mut lock(&engine)))
+    tokio::task::spawn_blocking(move || f(&engine))
         .await
         .expect("web handler panicked")
 }
@@ -281,7 +278,7 @@ fn query(q: Option<String>) -> Form {
 async fn queue_page(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
     let q = query(q);
     with_engine(&st, move |e| {
-        let list = api::item_list(e.review.items(), field(&q, "page"));
+        let list = api::item_list(e.review().items(), field(&q, "page"));
         ok(pages::queue(&list, field(&q, "msg")))
     })
     .await
@@ -290,7 +287,7 @@ async fn queue_page(State(st): State<AppState>, RawQuery(q): RawQuery) -> Respon
 async fn api_items(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
     let q = query(q);
     with_engine(&st, move |e| {
-        json(&api::item_list(e.review.items(), field(&q, "page")))
+        json(&api::item_list(e.review().items(), field(&q, "page")))
     })
     .await
 }
@@ -307,7 +304,7 @@ async fn api_entries(State(st): State<AppState>, RawQuery(q): RawQuery) -> Respo
 async fn api_history(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
     let q = query(q);
     with_engine(&st, move |e| {
-        json(&api::history_list(e.journal.entries(), field(&q, "page")))
+        json(&api::history_list(e.journal().entries(), field(&q, "page")))
     })
     .await
 }
@@ -316,10 +313,10 @@ async fn item_page(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> 
     let Ok(id) = id.parse::<u64>() else {
         return html(StatusCode::NOT_FOUND, pages::not_found());
     };
-    with_engine(&st, move |e| match e.review.get(id) {
+    with_engine(&st, move |e| match e.review().get(id).cloned() {
         Some(it) => {
-            let fix = pages::initial_fix(it);
-            ok(pages::item(it, e.item_output(it), &fix, None, None))
+            let fix = pages::initial_fix(&it);
+            ok(pages::item(&it, e.item_output(&it), &fix, None, None))
         }
         None => html(StatusCode::NOT_FOUND, pages::not_found()),
     })
@@ -374,7 +371,7 @@ fn add_page(e: &Engine, dir: Option<&str>, page: Option<&str>, error: Option<&st
 async fn history_page(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
     let q = query(q);
     with_engine(&st, move |e| {
-        let list = api::history_list(e.journal.entries(), field(&q, "page"));
+        let list = api::history_list(e.journal().entries(), field(&q, "page"));
         ok(pages::history(&list, field(&q, "msg"), None))
     })
     .await
@@ -390,9 +387,8 @@ async fn history_undo(
     };
     let form = parse_form(&body);
     with_engine(&st, move |e| {
-        let exec = e.executor().clone();
         let page = page_param(&form);
-        match e.journal.undo_batch(batch, &exec) {
+        match e.undo_batch(batch) {
             Ok(undone) if undone.is_empty() => redirect(&format!(
                 "/history?{page}msg={}",
                 url_encode("Nothing to undo")
@@ -406,7 +402,7 @@ async fn history_undo(
                 ))
             )),
             Err(err) => {
-                let list = api::history_list(e.journal.entries(), field(&form, "page"));
+                let list = api::history_list(e.journal().entries(), field(&form, "page"));
                 html(
                     StatusCode::CONFLICT,
                     pages::history(&list, None, Some(&format!("{err:#}"))),
@@ -472,8 +468,8 @@ fn back(form: &[(String, String)], msg: &str) -> Response {
     redirect(&format!("/?{}msg={}", page_param(form), url_encode(msg)))
 }
 
-fn item_action(e: &mut Engine, id: u64, action: &str, form: &[(String, String)]) -> Response {
-    let Some(item) = e.review.get(id).cloned() else {
+fn item_action(e: &Engine, id: u64, action: &str, form: &[(String, String)]) -> Response {
+    let Some(item) = e.review().get(id).cloned() else {
         return html(StatusCode::NOT_FOUND, pages::not_found());
     };
     let fix = fix_from(form, item.kind);
@@ -509,7 +505,7 @@ fn item_action(e: &mut Engine, id: u64, action: &str, form: &[(String, String)])
         },
         "apply" => match e.apply(id, &fix) {
             Ok(events) => {
-                if e.review.get(id).is_none() {
+                if e.review().get(id).is_none() {
                     let dst = events
                         .first()
                         .and_then(|ev| match &ev.result {

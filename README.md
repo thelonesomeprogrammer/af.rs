@@ -77,6 +77,8 @@ Medians of three runs on one 4-core machine, release builds: the last version wi
 
 The old web server stalled about 40 ms on every request; axum answers in well under a millisecond. Placing files costs a little more than appending to a JSON file, in exchange for transactional writes and caches that survive restarts. (An embedded SurrealDB was tried first: it was no faster than SQLite on any of these, while making the binary 59 MB, using 50–85 MB of RAM, taking 0.2 s to open and locking out the CLI while the daemon ran.)
 
+The review UI stays responsive while the daemon works through a backlog: the journal and the review queue are locked only for the in-memory check or the database write, never while files are read, metadata is looked up online or links are made.
+
 ## Configuration
 
 `afrs` reads `/config/af.toml`, or the file named by `AF_CONFIG` or `--config`. [`examples/af.toml`](examples/af.toml) lists every option with its default. Environment variables override the file. Run `afrs check-config` to validate a config; it lists every problem it finds.
