@@ -3,21 +3,21 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use afrs::config::Config;
 use afrs::pipeline::Engine;
 use common::*;
 
-fn start(s: &Sandbox, password: Option<&str>) -> (SocketAddr, Arc<Mutex<Engine>>) {
+fn start(s: &Sandbox, password: Option<&str>) -> (SocketAddr, Arc<Engine>) {
     s.write_config(
         "uncertain = \"hold\"",
         "[metadata]\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"tv\"\n",
     );
     let cfg = Config::load(Some(&s.config_path()), |_| None).unwrap();
-    let mut engine = Engine::new(cfg, None).unwrap();
+    let engine = Engine::new(cfg, None).unwrap();
     engine.run_all();
-    let engine = Arc::new(Mutex::new(engine));
+    let engine = Arc::new(engine);
     let (addr, _) =
         afrs::web::spawn("127.0.0.1:0", password.map(String::from), engine.clone()).unwrap();
     (addr, engine)
@@ -72,7 +72,7 @@ fn list_preview_apply() {
     assert!(html.contains("1 item needs attention"), "{html}");
     assert!(html.contains("&lt;script&gt;"), "escaped");
     assert!(!html.contains("<script>"), "not injected");
-    let id = engine.lock().unwrap().review.items()[0].id;
+    let id = engine.review().items()[0].id;
 
     let (st, html) = get(addr, &format!("/item/{id}"), None);
     assert_eq!(st, 200);
@@ -104,7 +104,7 @@ fn list_preview_apply() {
     let (st, html) = get(addr, "/history", None);
     assert_eq!(st, 200);
     assert!(html.contains("Fixed Show - S02E05.mkv"), "{html}");
-    let batch = engine.lock().unwrap().journal.entries()[0].batch;
+    let batch = engine.journal().entries()[0].batch;
     let (st, _, _) = post(addr, &format!("/history/{batch}/undo"), None, "");
     assert_eq!(st, 403, "undo is a POST like the others: same-origin only");
     let (st, _, loc) = post(addr, &format!("/history/{batch}/undo"), Some(&origin), "");
@@ -120,7 +120,7 @@ fn bad_fix_shows_the_error() {
     let s = Sandbox::new();
     s.file("x.mkv", b"1");
     let (addr, engine) = start(&s, None);
-    let id = engine.lock().unwrap().review.items()[0].id;
+    let id = engine.review().items()[0].id;
     let (st, html, _) = post(
         addr,
         &format!("/item/{id}/apply"),
@@ -132,7 +132,7 @@ fn bad_fix_shows_the_error() {
         html.contains("season"),
         "names the missing variable: {html}"
     );
-    assert_eq!(engine.lock().unwrap().review.items().len(), 1);
+    assert_eq!(engine.review().items().len(), 1);
 }
 
 #[test]
@@ -140,12 +140,12 @@ fn cross_site_posts_are_refused() {
     let s = Sandbox::new();
     s.file("x.mkv", b"1");
     let (addr, engine) = start(&s, None);
-    let id = engine.lock().unwrap().review.items()[0].id;
+    let id = engine.review().items()[0].id;
     for origin in [Some("http://evil.example"), None] {
         let (st, _, _) = post(addr, &format!("/item/{id}/dismiss"), origin, "");
         assert_eq!(st, 403, "{origin:?}");
     }
-    assert_eq!(engine.lock().unwrap().review.items().len(), 1);
+    assert_eq!(engine.review().items().len(), 1);
 
     let (st, _, loc) = post(
         addr,
@@ -154,7 +154,7 @@ fn cross_site_posts_are_refused() {
         "",
     );
     assert_eq!((st, loc.starts_with("/?msg=Dismissed")), (303, true));
-    assert!(engine.lock().unwrap().review.items().is_empty());
+    assert!(engine.review().items().is_empty());
 }
 
 #[test]
@@ -264,7 +264,7 @@ fn queue_is_paged_ten_at_a_time() {
     s.file("<script>alert(1)</script>.mkv", b"1");
     let (addr, engine) = start(&s, None);
     let origin = format!("http://{addr}");
-    assert_eq!(engine.lock().unwrap().review.items().len(), 12);
+    assert_eq!(engine.review().items().len(), 12);
 
     let (st, html) = get(addr, "/", None);
     assert_eq!(st, 200);
@@ -417,4 +417,112 @@ fn assets_are_cached_and_responses_compressed() {
     assert!(head.contains("content-encoding: gzip"), "{head}");
     let (head, _) = raw_get(addr, "/", "");
     assert!(!head.contains("content-encoding"), "{head}");
+}
+
+/// A movie watch whose TMDB lookups take `delay` to answer.
+async fn slow_tmdb(s: &Sandbox, delay: std::time::Duration) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search/movie"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "results": [{"id": 7, "title": "Known Film", "release_date": "1999-05-01"}]
+                }))
+                .set_delay(delay),
+        )
+        .mount(&server)
+        .await;
+    s.write_config(
+        "uncertain = \"hold\"",
+        &format!(
+            "[metadata]\ntmdb_api_key = \"k3y\"\ntmdb_url = \"{}\"\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"movie\"\n",
+            server.uri()
+        ),
+    );
+    server
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pages_are_served_while_a_lookup_is_in_flight() {
+    let s = Sandbox::new();
+    let _server = slow_tmdb(&s, std::time::Duration::from_secs(3)).await;
+    s.file("Known.Film.1999.mkv", b"1");
+    let cfg = Config::load(Some(&s.config_path()), |_| None).unwrap();
+    let engine = Arc::new(Engine::new(cfg, None).unwrap());
+    let (addr, _) = afrs::web::spawn("127.0.0.1:0", None, engine.clone()).unwrap();
+
+    let worker = {
+        let engine = engine.clone();
+        std::thread::spawn(move || engine.run_all())
+    };
+    // Let the worker reach the (slow) lookup.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    for path in ["/", "/api/items", "/history", "/add"] {
+        let (took, status) = blocking(move || {
+            let t = std::time::Instant::now();
+            let (status, _) = get(addr, path, None);
+            (t.elapsed(), status)
+        })
+        .await;
+        assert_eq!(status, 200, "{path}");
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "{path} took {took:?} while the daemon was looking up metadata"
+        );
+    }
+    assert!(!worker.is_finished(), "the lookup should still be running");
+    let report = blocking(move || worker.join().unwrap()).await;
+    assert_eq!(report.done(), 1, "{report:?}");
+    assert_eq!(s.library(), ["Known Film (1999)/Known Film (1999).mkv"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_runs_place_a_file_once() {
+    let s = Sandbox::new();
+    let _server = slow_tmdb(&s, std::time::Duration::from_millis(500)).await;
+    s.file("Known.Film.1999.mkv", b"1");
+    let cfg = Config::load(Some(&s.config_path()), |_| None).unwrap();
+    let engine = Arc::new(Engine::new(cfg, None).unwrap());
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let engine = engine.clone();
+            std::thread::spawn(move || engine.run_all())
+        })
+        .collect();
+    let reports = blocking(move || {
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    })
+    .await;
+    use afrs::action::{Outcome, SkipReason};
+    use afrs::pipeline::EventResult;
+    let done: usize = reports.iter().map(|r| r.done()).sum();
+    // The second thread sees the journal entry the first one wrote (not just a file that
+    // happens to be there already).
+    let seen: usize = reports
+        .iter()
+        .map(|r| {
+            r.count(|e| {
+                matches!(
+                    e,
+                    EventResult::Outcome(Outcome::Skipped {
+                        reason: SkipReason::AlreadyProcessed,
+                        ..
+                    })
+                )
+            })
+        })
+        .sum();
+    assert_eq!((done, seen), (1, 1), "{reports:?}");
+    assert_eq!(engine.journal().entries().len(), 1);
+    assert_eq!(s.library(), ["Known Film (1999)/Known Film (1999).mkv"]);
 }

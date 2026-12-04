@@ -185,7 +185,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Run { paths, action } => {
             let cfg = load_config(&cli)?;
-            let mut engine = Engine::new(cfg, *action)?;
+            let engine = Engine::new(cfg, *action)?;
             let report = if paths.is_empty() {
                 engine.run_all()
             } else {
@@ -207,7 +207,7 @@ fn run(cli: Cli) -> Result<()> {
             action,
         } => {
             let cfg = load_config(&cli)?;
-            let mut engine = Engine::new(cfg, *action)?;
+            let engine = Engine::new(cfg, *action)?;
             let item = engine.manual_item(path, *kind)?;
             let mut vars = item.vars.clone();
             for kv in set {
@@ -281,7 +281,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             let stop = afrs::watcher::stop_flag()?;
             let web = cfg.web.clone();
-            let engine = std::sync::Arc::new(std::sync::Mutex::new(Engine::new(cfg, None)?));
+            let engine = std::sync::Arc::new(Engine::new(cfg, None)?);
             if let Some(listen) = &web.listen {
                 let (addr, _) = afrs::web::spawn(listen, web.password.clone(), engine.clone())?;
                 let auth = if web.password.is_some() {

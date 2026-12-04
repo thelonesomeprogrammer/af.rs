@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -86,12 +87,22 @@ struct WatchRt {
     pattern: Option<Regex>,
 }
 
+/// Shared between the watcher and the web UI, which use it from several threads at once
+/// (everything takes `&self`).
+///
+/// Locking: the journal and the review queue each have their own mutex, taken only for the
+/// in-memory check or the database write and dropped at once. No lock is held while files
+/// are read (directory walks, tags, fingerprints) or metadata is looked up online. `placing`
+/// serializes the short step "check the journal again, run the action, record it", so two
+/// threads never place the same file twice. Order: `placing`, then `journal`, then `review`;
+/// `journal` and `review` are never held together.
 pub struct Engine {
     pub cfg: Config,
     watches: Vec<WatchRt>,
     exec: Executor,
-    pub journal: Journal,
-    pub review: ReviewQueue,
+    journal: Mutex<Journal>,
+    review: Mutex<ReviewQueue>,
+    placing: Mutex<()>,
     meta: Metadata,
     action_override: Option<Action>,
     /// The database behind the journal, review queue and caches (`None` in some tests).
@@ -150,8 +161,9 @@ impl Engine {
             cfg,
             watches,
             exec,
-            journal,
-            review,
+            journal: Mutex::new(journal),
+            review: Mutex::new(review),
+            placing: Mutex::new(()),
             meta,
             action_override,
             store,
@@ -162,8 +174,28 @@ impl Engine {
         &self.exec
     }
 
+    /// The journal, locked. Hold the guard briefly: processing waits for it.
+    pub fn journal(&self) -> MutexGuard<'_, Journal> {
+        self.journal.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The review queue, locked. Hold the guard briefly: processing waits for it.
+    pub fn review(&self) -> MutexGuard<'_, ReviewQueue> {
+        self.review.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn placing(&self) -> MutexGuard<'_, ()> {
+        self.placing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Undo one batch of the journal (see [`Journal::undo_batch`]).
+    pub fn undo_batch(&self, batch: u64) -> Result<Vec<journal::Undone>> {
+        let _placing = self.placing();
+        self.journal().undo_batch(batch, &self.exec)
+    }
+
     /// Process every configured input folder once.
-    pub fn run_all(&mut self) -> Report {
+    pub fn run_all(&self) -> Report {
         let mut report = Report::default();
         for i in 0..self.watches.len() {
             let input = self.watches[i].input.clone();
@@ -173,7 +205,7 @@ impl Engine {
     }
 
     /// Process specific files or directories. Each path must be inside a configured watch input.
-    pub fn run_paths(&mut self, paths: &[PathBuf]) -> Result<Report> {
+    pub fn run_paths(&self, paths: &[PathBuf]) -> Result<Report> {
         let mut report = Report::default();
         for p in paths {
             let abs = std::path::absolute(p)?;
@@ -195,7 +227,7 @@ impl Engine {
             .map(|(i, _)| i)
     }
 
-    fn process_tree(&mut self, widx: usize, path: &Path, report: &mut Report) {
+    fn process_tree(&self, widx: usize, path: &Path, report: &mut Report) {
         let meta = match fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) => {
@@ -266,7 +298,7 @@ impl Engine {
     /// Put a unit into the review queue.
     #[allow(clippy::too_many_arguments)]
     fn hold(
-        &mut self,
+        &self,
         widx: usize,
         unit: &Path,
         files: Vec<HeldFile>,
@@ -278,7 +310,7 @@ impl Engine {
     ) -> Result<EventResult> {
         tracing::warn!("{}: held for review: {reason}", unit.display());
         let msg = reason.to_string();
-        self.review.add(ReviewItem {
+        self.review().add(ReviewItem {
             id: 0,
             ts: 0,
             watch_input: self.watches[widx].input.clone(),
@@ -294,18 +326,19 @@ impl Engine {
     }
 
     /// Check the review queue for a source. `Some` = do not process it now.
-    fn review_gate(&mut self, file: &Path, fp: (u64, u64)) -> Result<Option<EventResult>> {
-        if self.review.is_dismissed(file, fp) {
+    fn review_gate(&self, file: &Path, fp: (u64, u64)) -> Result<Option<EventResult>> {
+        let mut review = self.review();
+        if review.is_dismissed(file, fp) {
             return Ok(Some(EventResult::Ignored(
                 "dismissed in the review UI".into(),
             )));
         }
-        self.review.forget_stale(file, fp)?;
-        match self.review.held(file, fp) {
+        review.forget_stale(file, fp)?;
+        match review.held(file, fp) {
             // A failed lookup may work now: try again.
             Some(item) if item.reason.retryable() => {
                 let id = item.id;
-                self.review.remove(id)?;
+                review.remove(id)?;
                 Ok(None)
             }
             Some(item) => Ok(Some(EventResult::Held(item.reason.to_string()))),
@@ -315,7 +348,7 @@ impl Engine {
 
     /// Process a single file; events for sidecars that moved with it go to `extra_events`.
     pub fn process_file(
-        &mut self,
+        &self,
         widx: usize,
         file: &Path,
         extra_events: &mut Vec<Event>,
@@ -325,11 +358,8 @@ impl Engine {
         }
         let fp = journal::fingerprint(file)
             .with_context(|| format!("cannot stat {}", file.display()))?;
-        if let Some(prev) = self.journal.already_processed(file, fp) {
-            return Ok(EventResult::Outcome(Outcome::Skipped {
-                dst: prev.dst.clone(),
-                reason: SkipReason::AlreadyProcessed,
-            }));
+        if let Some(done) = self.skip_if_processed(file, fp) {
+            return Ok(done);
         }
         if let Some(r) = self.review_gate(file, fp)? {
             return Ok(r);
@@ -402,7 +432,7 @@ impl Engine {
 
     /// Place a main file and let its sidecars follow it (one batch).
     fn place_with_extras(
-        &mut self,
+        &self,
         widx: usize,
         file: &Path,
         dst: &Path,
@@ -410,6 +440,19 @@ impl Engine {
         kind: Kind,
         extra_events: &mut Vec<Event>,
     ) -> Result<EventResult> {
+        // Read the folder before taking the lock.
+        let extras: Vec<_> = extras::find(file, kind)
+            .into_iter()
+            .map(|(src, target)| {
+                let fp = journal::fingerprint(&src);
+                (src, target, fp)
+            })
+            .collect();
+        let _placing = self.placing();
+        // Another thread (the daemon, or the web UI) may have placed it meanwhile.
+        if let Some(done) = self.skip_if_processed(file, fp) {
+            return Ok(done);
+        }
         let mut batch = None;
         let main = self.place(widx, file, dst, fp, &mut batch)?;
 
@@ -421,9 +464,9 @@ impl Engine {
             _ => None,
         };
         if let Some(main_dst) = placed {
-            for (src, target) in extras::find(file, kind) {
-                let result = match journal::fingerprint(&src) {
-                    Some(fp) if self.journal.already_processed(&src, fp).is_none() => self
+            for (src, target, fp) in extras {
+                let result = match fp {
+                    Some(fp) if self.journal().already_processed(&src, fp).is_none() => self
                         .place(widx, &src, &target.path(&main_dst), fp, &mut batch)
                         .unwrap_or_else(|e| EventResult::Error(format!("{e:#}"))),
                     Some(_) => continue,
@@ -435,10 +478,20 @@ impl Engine {
         Ok(main)
     }
 
+    /// `Skipped(AlreadyProcessed)` if the journal already has this exact source.
+    fn skip_if_processed(&self, file: &Path, fp: (u64, u64)) -> Option<EventResult> {
+        let journal = self.journal();
+        let prev = journal.already_processed(file, fp)?;
+        Some(EventResult::Outcome(Outcome::Skipped {
+            dst: prev.dst.clone(),
+            reason: SkipReason::AlreadyProcessed,
+        }))
+    }
+
     /// Put `file` at `dst` with the watch's action and conflict policy, and journal it in
-    /// `batch` (a new batch is started on first use).
+    /// `batch` (a new batch is started on first use). Call with `placing` held.
     fn place(
-        &mut self,
+        &self,
         widx: usize,
         file: &Path,
         dst: &Path,
@@ -459,16 +512,16 @@ impl Engine {
             replaced,
         } = &outcome
         {
-            let b = *batch.get_or_insert_with(|| self.journal.begin_batch());
-            self.journal
-                .record(b, *action, file, dst, &root, fp, *replaced)?;
+            let mut journal = self.journal();
+            let b = *batch.get_or_insert_with(|| journal.begin_batch());
+            journal.record(b, *action, file, dst, &root, fp, *replaced)?;
         }
         Ok(EventResult::Outcome(outcome))
     }
 
     /// A multi-file audiobook: every file in the folder (including disc subfolders, covers and
     /// cue sheets) moves as one unit into the book's library folder, keeping its relative path.
-    fn process_audiobook_dir(&mut self, widx: usize, dir: &Path, report: &mut Report) {
+    fn process_audiobook_dir(&self, widx: usize, dir: &Path, report: &mut Report) {
         if let Err(e) = self.try_audiobook_dir(widx, dir, report) {
             report.events.push(Event {
                 src: dir.into(),
@@ -477,11 +530,12 @@ impl Engine {
         }
     }
 
-    fn try_audiobook_dir(&mut self, widx: usize, dir: &Path, report: &mut Report) -> Result<()> {
+    fn try_audiobook_dir(&self, widx: usize, dir: &Path, report: &mut Report) -> Result<()> {
         let mut files = Vec::new();
         collect_files(dir, &mut files);
         files.sort();
-        let mut pending = Vec::new();
+        // Stat every file first, then check them all against the journal in one lock.
+        let mut stamped = Vec::new();
         for f in files {
             if is_partial(&f) {
                 report.events.push(Event {
@@ -491,20 +545,27 @@ impl Engine {
                 continue;
             }
             match journal::fingerprint(&f) {
-                Some(fp) => match self.journal.already_processed(&f, fp) {
+                Some(fp) => stamped.push((f, fp)),
+                None => report.events.push(Event {
+                    src: f,
+                    result: EventResult::Error("cannot stat".into()),
+                }),
+            }
+        }
+        let mut pending = Vec::new();
+        {
+            let journal = self.journal();
+            for (f, fp) in stamped {
+                match journal.already_processed(&f, fp) {
                     Some(prev) => report.events.push(Event {
-                        src: f.clone(),
+                        src: f,
                         result: EventResult::Outcome(Outcome::Skipped {
                             dst: prev.dst.clone(),
                             reason: SkipReason::AlreadyProcessed,
                         }),
                     }),
                     None => pending.push((f, fp)),
-                },
-                None => report.events.push(Event {
-                    src: f,
-                    result: EventResult::Error("cannot stat".into()),
-                }),
+                }
             }
         }
         if pending.is_empty() {
@@ -602,26 +663,30 @@ impl Engine {
             }
         }
         let target = target?;
-        let events = self.place_book_dir(widx, dir, &pending, &target);
-        report.events.extend(events);
+        let moves: Vec<_> = pending
+            .into_iter()
+            .map(|(f, fp)| {
+                let dst = target.join(f.strip_prefix(dir).unwrap_or(&f));
+                (f, fp, dst)
+            })
+            .collect();
+        report.events.extend(self.place_all(widx, &moves));
         Ok(())
     }
 
-    /// Place every file of an audiobook folder under `target`, keeping relative paths.
-    fn place_book_dir(
-        &mut self,
-        widx: usize,
-        dir: &Path,
-        files: &[(PathBuf, (u64, u64))],
-        target: &Path,
-    ) -> Vec<Event> {
+    /// Place `(source, fingerprint, destination)` as one batch (an audiobook folder).
+    fn place_all(&self, widx: usize, moves: &[(PathBuf, (u64, u64), PathBuf)]) -> Vec<Event> {
+        let _placing = self.placing();
         let mut batch = None;
         let mut events = Vec::new();
-        for (f, fp) in files {
-            let dst = target.join(f.strip_prefix(dir).unwrap_or(f));
-            let result = self
-                .place(widx, f, &dst, *fp, &mut batch)
-                .unwrap_or_else(|e| EventResult::Error(format!("{e:#}")));
+        for (f, fp, dst) in moves {
+            // Another thread may have placed it meanwhile.
+            let result = match self.skip_if_processed(f, *fp) {
+                Some(done) => done,
+                None => self
+                    .place(widx, f, dst, *fp, &mut batch)
+                    .unwrap_or_else(|e| EventResult::Error(format!("{e:#}"))),
+            };
             events.push(Event {
                 src: f.clone(),
                 result,
@@ -647,8 +712,8 @@ impl Engine {
 
     /// Work out where a held item would go with the user's corrections. Touches nothing.
     pub fn preview(&self, id: u64, fix: &Fix) -> Result<Plan> {
-        let item = self.review.get(id).context("no such review item")?;
-        self.preview_item(item, fix)
+        let item = self.review().get(id).cloned();
+        self.preview_item(&item.context("no such review item")?, fix)
     }
 
     fn preview_item(&self, item: &ReviewItem, fix: &Fix) -> Result<Plan> {
@@ -740,24 +805,21 @@ impl Engine {
 
     /// Place a held item with the user's corrections. The item leaves the queue once its
     /// main file (or every file of a folder) has been placed.
-    pub fn apply(&mut self, id: u64, fix: &Fix) -> Result<Vec<Event>> {
-        let item = self.review.get(id).context("no such review item")?.clone();
+    pub fn apply(&self, id: u64, fix: &Fix) -> Result<Vec<Event>> {
+        let item = self.review().get(id).cloned();
+        let item = item.context("no such review item")?;
+        // May look up metadata online: no lock held.
         let plan = self.preview_item(&item, fix)?;
         let (events, done) = self.place_plan(&item, &plan, fix.kind)?;
         if done {
-            self.review.remove(id)?;
+            self.review().remove(id)?;
         }
         Ok(events)
     }
 
     /// Carry out a [`Plan`] for `item`. Returns the events and whether everything that
     /// matters was placed.
-    fn place_plan(
-        &mut self,
-        item: &ReviewItem,
-        plan: &Plan,
-        kind: Kind,
-    ) -> Result<(Vec<Event>, bool)> {
+    fn place_plan(&self, item: &ReviewItem, plan: &Plan, kind: Kind) -> Result<(Vec<Event>, bool)> {
         let widx = self.item_watch(item)?;
         for f in &item.files {
             if journal::fingerprint(&f.path) != Some((f.size, f.mtime_ns)) {
@@ -768,18 +830,13 @@ impl Engine {
             }
         }
         let events = if item.book_dir {
-            let mut events = Vec::new();
-            let mut batch = None;
-            for (f, (_, dst)) in item.files.iter().zip(&plan.moves) {
-                let result = self
-                    .place(widx, &f.path, dst, (f.size, f.mtime_ns), &mut batch)
-                    .unwrap_or_else(|e| EventResult::Error(format!("{e:#}")));
-                events.push(Event {
-                    src: f.path.clone(),
-                    result,
-                });
-            }
-            events
+            let moves: Vec<_> = item
+                .files
+                .iter()
+                .zip(&plan.moves)
+                .map(|(f, (_, dst))| (f.path.clone(), (f.size, f.mtime_ns), dst.clone()))
+                .collect();
+            self.place_all(widx, &moves)
         } else {
             let f = &item.files[0];
             let mut extra = Vec::new();
@@ -875,14 +932,21 @@ impl Engine {
             detected = Kind::Generic;
         }
 
-        let mut held = Vec::new();
-        let mut placed = None;
+        let mut stamped = Vec::new();
         for f in files {
             let fp =
                 journal::fingerprint(&f).with_context(|| format!("cannot stat {}", f.display()))?;
-            match self.journal.already_processed(&f, fp) {
-                Some(prev) => placed = Some(prev.dst.clone()),
-                None => held.push(HeldFile::new(&f, fp)),
+            stamped.push((f, fp));
+        }
+        let mut held = Vec::new();
+        let mut placed = None;
+        {
+            let journal = self.journal();
+            for (f, fp) in stamped {
+                match journal.already_processed(&f, fp) {
+                    Some(prev) => placed = Some(prev.dst.clone()),
+                    None => held.push(HeldFile::new(&f, fp)),
+                }
             }
         }
         if held.is_empty() {
@@ -911,28 +975,28 @@ impl Engine {
 
     /// Add a file or folder to the review queue so the user can fill in its metadata in the
     /// web UI. While it waits there, automatic processing leaves it alone.
-    pub fn add_manual(&mut self, path: &Path, kind: Option<Kind>) -> Result<u64> {
+    pub fn add_manual(&self, path: &Path, kind: Option<Kind>) -> Result<u64> {
         let item = self.manual_item(path, kind)?;
         tracing::info!("{}: added for manual import", item.unit.display());
-        self.review.add(item)
+        self.review().add(item)
     }
 
     /// Import a file or folder in one step with the user's own metadata (`afrs import`).
     /// The prefilled variables are not used: pass every variable the format needs in `fix`.
-    pub fn import(&mut self, path: &Path, fix: &Fix) -> Result<(Plan, Vec<Event>)> {
+    pub fn import(&self, path: &Path, fix: &Fix) -> Result<(Plan, Vec<Event>)> {
         let item = self.manual_item(path, Some(fix.kind))?;
         let plan = self.preview_item(&item, fix)?;
         let (events, done) = self.place_plan(&item, &plan, fix.kind)?;
         if done {
             // It may have been waiting in the review queue.
-            self.review.release(&item.files)?;
+            self.review().release(&item.files)?;
         }
         Ok((plan, events))
     }
 
     /// Forget a held item and run automatic identification on it again.
-    pub fn retry(&mut self, id: u64) -> Result<Report> {
-        let item = self.review.remove(id)?.context("no such review item")?;
+    pub fn retry(&self, id: u64) -> Result<Report> {
+        let item = self.review().remove(id)?.context("no such review item")?;
         if fs::symlink_metadata(&item.unit).is_err() {
             return Ok(Report::default());
         }
@@ -941,12 +1005,13 @@ impl Engine {
 
     /// Leave a held item's files alone for good (until they change). An item added by hand
     /// is simply removed, and its files go back to automatic processing.
-    pub fn dismiss(&mut self, id: u64) -> Result<()> {
-        let item = self.review.get(id).context("no such review item")?;
+    pub fn dismiss(&self, id: u64) -> Result<()> {
+        let mut review = self.review();
+        let item = review.get(id).context("no such review item")?;
         if item.reason == HoldReason::Manual {
-            self.review.remove(id)?;
+            review.remove(id)?;
         } else {
-            self.review.dismiss(id)?;
+            review.dismiss(id)?;
         }
         Ok(())
     }
