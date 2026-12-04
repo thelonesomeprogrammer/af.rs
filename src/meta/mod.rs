@@ -2,6 +2,7 @@
 //! database), plus the providers
 //! (TMDB for video, rreading-glasses for books).
 
+pub mod audible;
 pub mod embedded;
 pub mod readinglasses;
 pub mod tmdb;
@@ -25,7 +26,8 @@ pub struct Http {
     agent: ureq::Agent,
     store: Option<Arc<Store>>,
     ttl: Duration,
-    memo: Mutex<HashMap<String, Value>>,
+    /// `None`: the server answered 404.
+    memo: Mutex<HashMap<String, Option<Value>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +36,9 @@ struct CacheEntry {
     t: u64,
     key: String,
     body: Value,
+    /// The server answered 404 (remembered, so a missing ISBN/ASIN is not asked again).
+    #[serde(default)]
+    missing: bool,
 }
 
 fn now() -> u64 {
@@ -100,8 +105,19 @@ impl Http {
     }
 
     /// GET `url` (which may contain secrets) and parse JSON. `key` identifies the request for
-    /// caching and logs and must not contain secrets.
+    /// caching and logs and must not contain secrets. A 404 is an error.
     pub fn get_json(&self, url: &str, key: &str, headers: &[(&str, &str)]) -> Result<Value> {
+        self.get_json_opt(url, key, headers)?
+            .with_context(|| format!("request failed: {key}: http status: 404"))
+    }
+
+    /// Like [`Http::get_json`], but a 404 (nothing at that URL) is `Ok(None)`.
+    pub fn get_json_opt(
+        &self,
+        url: &str,
+        key: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<Option<Value>> {
         if let Some(v) = self.memo.lock().unwrap().get(key) {
             return Ok(v.clone());
         }
@@ -109,8 +125,9 @@ impl Http {
             match db.get::<CacheEntry>(store::HTTP_CACHE, key) {
                 Ok(Some(e)) if e.key == key && now().saturating_sub(e.t) < self.ttl.as_secs() => {
                     tracing::trace!("cache hit {key}");
-                    self.memo.lock().unwrap().insert(key.into(), e.body.clone());
-                    return Ok(e.body);
+                    let body = (!e.missing).then_some(e.body);
+                    self.memo.lock().unwrap().insert(key.into(), body.clone());
+                    return Ok(body);
                 }
                 Ok(_) => {}
                 Err(e) => tracing::warn!("cannot read metadata cache: {e:#}"),
@@ -123,7 +140,8 @@ impl Http {
             let entry = CacheEntry {
                 t: now(),
                 key: key.into(),
-                body: body.clone(),
+                missing: body.is_none(),
+                body: body.clone().unwrap_or(Value::Null),
             };
             if let Err(e) = db.put(store::HTTP_CACHE, key, 0, &entry) {
                 tracing::warn!("cannot write metadata cache: {e:#}");
@@ -144,7 +162,8 @@ impl Http {
 
     /// GET with retries: rate limits (429) and temporary outages (502/503/504) are retried
     /// with backoff, honouring `Retry-After` when the server sends it.
-    fn fetch(&self, url: &str, key: &str, headers: &[(&str, &str)]) -> Result<Value> {
+    /// A 404 is `Ok(None)`.
+    fn fetch(&self, url: &str, key: &str, headers: &[(&str, &str)]) -> Result<Option<Value>> {
         let mut attempt = 0;
         loop {
             tracing::debug!("GET {key}");
@@ -160,7 +179,12 @@ impl Http {
                 return resp
                     .body_mut()
                     .read_json()
+                    .map(Some)
                     .with_context(|| format!("invalid JSON from {key}"));
+            }
+            if status == 404 {
+                tracing::debug!("{key}: not found");
+                return Ok(None);
             }
             if !matches!(status, 429 | 502 | 503 | 504) || attempt >= MAX_RETRIES {
                 anyhow::bail!("request failed: {key}: http status: {status}");
@@ -188,11 +212,44 @@ const MAX_RETRIES: u32 = 4;
 /// Upper bound for one wait, also for a long `Retry-After`.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
+/// Deserialize a field that the server may send as `null`: `null` becomes the default.
+/// (`#[serde(default)]` alone only covers a missing field.)
+pub(crate) fn null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// The names in an author field: tags often hold `Author, Narrator`, `A; B` or `A & B`.
+pub fn split_names(s: &str) -> Vec<String> {
+    crate::parse::common::re!(r"(?i)\s*(?:[,;/&]|\band\b)\s*")
+        .split(s)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Does any name of the author field `want` match one of the candidate's authors?
+/// True when either side has no names.
+pub fn authors_match(want: &str, got: &[&str]) -> bool {
+    let want = split_names(want);
+    want.is_empty()
+        || got.is_empty()
+        || want
+            .iter()
+            .any(|w| name_score(w, got) > 0 || name_score(w, &[&got.join(" ")]) > 0)
+}
+
 /// All configured metadata providers.
 #[derive(Default)]
 pub struct Metadata {
     pub tmdb: Option<tmdb::Tmdb>,
     pub books: Option<readinglasses::ReadingGlasses>,
+    /// Audible catalog, for audiobooks.
+    pub audible: Option<audible::Audible>,
 }
 
 impl Metadata {
@@ -211,7 +268,12 @@ impl Metadata {
         let books = Some(m.books_url.trim())
             .filter(|u| !u.is_empty())
             .map(|u| readinglasses::ReadingGlasses::new(http.clone(), u));
-        Self { tmdb, books }
+        let audible = audible::Audible::new(http.clone(), &m.audible_region);
+        Self {
+            tmdb,
+            books,
+            audible,
+        }
     }
 
     /// Improve `vars` with online metadata. On failure the offline values are kept.
@@ -219,7 +281,32 @@ impl Metadata {
         let result = match (kind, &self.tmdb) {
             (Kind::Tv, Some(t)) => t.enrich_tv(vars),
             (Kind::Movie, Some(t)) => t.enrich_movie(vars),
-            (Kind::Ebook | Kind::Audiobook, _) => match &self.books {
+            (Kind::Audiobook, _) => {
+                // Audible knows audiobooks best (narrator, series, ASIN); the book server is
+                // the fallback. A failure of one is only reported if the other found nothing.
+                let mut failed = None;
+                if let Some(a) = &self.audible {
+                    match a.enrich(vars) {
+                        Ok(true) => return Lookup::Matched,
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::info!("audible lookup failed: {e:#}");
+                            failed = Some(e);
+                        }
+                    }
+                }
+                if let Some(b) = &self.books {
+                    match (b.enrich(vars), failed) {
+                        (Ok(false), Some(e)) => Err(e),
+                        (r, _) => r,
+                    }
+                } else if self.audible.is_none() {
+                    return Lookup::NoProvider;
+                } else {
+                    failed.map_or(Ok(false), Err)
+                }
+            }
+            (Kind::Ebook, _) => match &self.books {
                 Some(b) => b.enrich(vars),
                 None => return Lookup::NoProvider,
             },

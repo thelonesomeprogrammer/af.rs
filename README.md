@@ -5,7 +5,7 @@
 - **TV episodes:** `S01E02`, `1x02`, multi-episode files, air dates, anime absolute numbers, and season folders and packs. With a TMDB key, it adds canonical show names and episode titles.
 - **Movies:** title, year, editions and `cd1`/`part 2` files. With a TMDB key, it adds canonical titles.
 - **Ebooks:** title, author, series and ISBN come from the EPUB's own metadata or the file name, and are canonicalized through [rreading-glasses](https://github.com/blampe/rreading-glasses) (no key needed).
-- **Audiobooks:** metadata comes from the audio tags (ID3, M4B and more) and the `Author/Series/01 - Title` folder layout. A multi-file book, including `CD1/CD2` folders, moves as **one unit** and keeps its file names. MP3 releases are handled too: per-disc albums (`Title (Disc 01)`), `(Unabridged)`, bitrates and `Narrated by …` credits are cleaned up, and in `auto` mode they are told apart from music (see [Kinds](#kinds)).
+- **Audiobooks:** metadata comes from the audio tags (ID3, M4B and more) and the `Author/Series/01 - Title` folder layout. A multi-file book, including `CD1/CD2` folders, moves as **one unit** and keeps its file names. Several `.m4b` files in one folder are separate books, unless they are numbered parts of one (`001 - Oathbringer.m4b`, `002 - Oathbringer.m4b`, … or the same album tag). MP3 releases are handled too: per-disc albums (`Title (Disc 01)`), `(Unabridged)`, bitrates and `Narrated by …` credits are cleaned up, and in `auto` mode they are told apart from music (see [Kinds](#kinds)).
 - **Books in parts:** `Title (Part 1 of 2)`, `Title - Pt 2`, `Title, Part Two` and `Title (1 of 2)` in names or tags set `part` and `parts`. The title is looked up without the marker, and every part lands in the same book folder (`Sunrise on the Reaping/Part 1/`, `Part 2/`).
 - **Generic files:** you write a regex and a naming template.
 - **Subtitles and extras:** `.srt` files (with their `.en`/`.forced` tags), release `Subs/` folders, `.nfo` files and posters follow their main file.
@@ -92,6 +92,7 @@ conflict = "skip"          # skip | overwrite | rename_suffix | replace_if_large
 [metadata]
 tmdb_api_key = ""          # TMDB v3 key or v4 read token; empty = offline
 books_url = "https://api.bookinfo.pro"
+audible_region = "us"      # audiobooks: us | uk | de | fr | ca | au | it | es | in | jp; "" = off
 
 [[watch]]
 input = "/data/downloads/tv"
@@ -110,7 +111,7 @@ kind = "tv"                # auto | tv | movie | ebook | audiobook | generic
 | `AF_DATABASE` | `general.database` (default: `afrs.db` next to the journal) |
 | `AF_DB_SYNC` | `every`: flush every database commit to disk (default: let SQLite's WAL batch them) |
 | `AF_JOURNAL`, `AF_CACHE_DIR` | `general.*` (legacy files, imported once) |
-| `AF_TMDB_API_KEY`, `AF_TMDB_URL`, `AF_LANGUAGE`, `AF_BOOKS_URL`, `AF_CACHE_TTL_HOURS` | `metadata.*` |
+| `AF_TMDB_API_KEY`, `AF_TMDB_URL`, `AF_LANGUAGE`, `AF_BOOKS_URL`, `AF_AUDIBLE_REGION`, `AF_CACHE_TTL_HOURS` | `metadata.*` |
 | `AF_INPUT` + `AF_OUTPUT` (+ `AF_KIND`, `AF_MATCH`, `AF_FORMAT`) | adds one watch folder |
 | `AF_UNCERTAIN`, `AF_REVIEW_FILE` | `general.uncertain`, `general.review_file` |
 | `AF_WEB_LISTEN`, `AF_WEB_PASSWORD` | `web.listen`, `web.password` |
@@ -180,6 +181,7 @@ Example: a Plex-style movie folder with the TMDB id: `{title} ({year}) \{tmdb-{t
 
 - **TMDB** (movies and TV) is used only when `tmdb_api_key` is set. Get a free key at [themoviedb.org](https://www.themoviedb.org/settings/api).
 - **rreading-glasses** (books) is the public `https://api.bookinfo.pro` by default. Lookups go by ISBN, then ASIN, then title and author. You can self-host it, or set `books_url = ""` for offline mode.
+- **Audible** (audiobooks) is asked first for audiobooks, through its public catalog API (no account needed): by ASIN, then title and author. It adds narrators, series and the Audible ASIN; rreading-glasses is the fallback. Pick the store with `audible_region`, or set it to `""` to turn it off.
 - Responses are cached in the database for `cache_ttl_hours`. A lookup that fails, is rate-limited or doesn't clearly match keeps the name parsed from the file. Nothing is ever renamed after a guess.
 
 ## Review UI

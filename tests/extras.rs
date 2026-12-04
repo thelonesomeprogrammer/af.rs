@@ -8,7 +8,7 @@ fn sandbox() -> Sandbox {
     let s = Sandbox::new();
     s.write_config(
         "action = \"hardlink\"\nconflict = \"rename_suffix\"",
-        "[metadata]\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"auto\"\n",
+        "[metadata]\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"auto\"\n",
     );
     s
 }

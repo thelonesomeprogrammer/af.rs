@@ -19,7 +19,7 @@ fn engine(s: &Sandbox) -> Engine {
 fn tv_config(s: &Sandbox) {
     s.write_config(
         "uncertain = \"hold\"",
-        "[metadata]\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"tv\"\n",
+        "[metadata]\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"tv\"\n",
     );
 }
 
@@ -143,7 +143,7 @@ fn place_mode_keeps_the_old_behaviour() {
     let s = Sandbox::new();
     s.write_config(
         "",
-        "[metadata]\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"tv\"\n",
+        "[metadata]\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"tv\"\n",
     );
     s.file("whatever.mkv", b"1");
     let mut e = engine(&s);
@@ -157,7 +157,7 @@ fn audiobook_folder_with_unrenderable_format_is_held_as_one_unit() {
     let s = Sandbox::new();
     s.write_config(
         "uncertain = \"hold\"",
-        "[metadata]\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"audiobook\"\nformat = \"{narrator}/{title}/\"\n",
+        "[metadata]\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"audiobook\"\nformat = \"{narrator}/{title}/\"\n",
     );
     s.file("Some Author/A Book/01.mp3", b"1");
     s.file("Some Author/A Book/02.mp3", b"2");
@@ -202,7 +202,7 @@ fn movie_config(s: &Sandbox, url: &str) {
     s.write_config(
         "uncertain = \"hold\"",
         &format!(
-            "[metadata]\ntmdb_api_key = \"k3y\"\ntmdb_url = \"{url}\"\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"movie\"\n"
+            "[metadata]\ntmdb_api_key = \"k3y\"\ntmdb_url = \"{url}\"\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"movie\"\n"
         ),
     );
 }
