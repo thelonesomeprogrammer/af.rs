@@ -47,11 +47,69 @@ fn import_a_book_with_my_own_data() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(s.library(), ["Jane Doe/Saga/The Lost Book.pdf"]);
 
-    // Journaled: a rescan leaves it alone, and importing again explains why not.
+    // Journaled: a rescan leaves it alone.
     let r = e.run_all();
     assert_eq!(r.done(), 0);
-    let err = e.import(&f, &fix).unwrap_err().to_string();
-    assert!(err.contains("already placed"), "{err}");
+
+    // Importing it again with new details replaces the earlier placement.
+    let fix = Fix {
+        kind: Kind::Ebook,
+        vars: vars(&[("title", "The Found Book"), ("author", "Jane Doe")]),
+        ..Default::default()
+    };
+    e.import(&f, &fix).unwrap();
+    assert_eq!(s.library(), ["Jane Doe/The Found Book.pdf"]);
+    let batches: Vec<u64> = e.journal().entries().iter().map(|j| j.batch).collect();
+    assert_eq!(batches.len(), 1, "{batches:?}");
+}
+
+#[test]
+fn reimport_by_hand_undoes_the_old_placement_only_on_apply() {
+    for action in ["hardlink", "move"] {
+        let s = Sandbox::new();
+        s.write_config(
+            &format!("uncertain = \"hold\"\naction = \"{action}\""),
+            "[metadata]\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"auto\"\n",
+        );
+        let f = s.file("Some Author - Some Title.epub", b"book");
+        let e = engine(&s);
+        assert_eq!(e.run_all().done(), 1);
+        assert_eq!(s.library(), ["Some Author/Some Title.epub"], "{action}");
+        // With `move` the source is gone from the watch folder: nothing to import again.
+        if action == "move" {
+            assert!(e.add_manual(&f, None).is_err());
+            continue;
+        }
+
+        // Added again by hand, then cancelled: the library is untouched.
+        let id = e.add_manual(&f, None).unwrap();
+        let item = e.review().get(id).unwrap().clone();
+        assert_eq!(e.previous_placements(&item).len(), 1);
+        e.dismiss(id).unwrap();
+        assert_eq!(s.library(), ["Some Author/Some Title.epub"]);
+
+        // Added again and applied: the old placement is replaced by the new one.
+        let id = e.add_manual(&f, None).unwrap();
+        let fix = Fix {
+            kind: Kind::Ebook,
+            vars: vars(&[("title", "Right Title"), ("author", "Right Author")]),
+            ..Default::default()
+        };
+        e.apply(id, &fix).unwrap();
+        assert!(e.review().items().is_empty());
+        assert_eq!(s.library(), ["Right Author/Right Title.epub"]);
+        assert_eq!(e.journal().entries().len(), 1);
+
+        // A bad fix fails before anything is undone.
+        let id = e.add_manual(&f, None).unwrap();
+        let bad = Fix {
+            kind: Kind::Ebook,
+            vars: vec![],
+            ..Default::default()
+        };
+        assert!(e.apply(id, &bad).is_err());
+        assert_eq!(s.library(), ["Right Author/Right Title.epub"]);
+    }
 }
 
 #[test]

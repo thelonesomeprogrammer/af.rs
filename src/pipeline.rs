@@ -810,6 +810,7 @@ impl Engine {
         let item = item.context("no such review item")?;
         // May look up metadata online: no lock held.
         let plan = self.preview_item(&item, fix)?;
+        self.replace_previous(&item)?;
         let (events, done) = self.place_plan(&item, &plan, fix.kind)?;
         if done {
             self.review().remove(id)?;
@@ -938,26 +939,14 @@ impl Engine {
                 journal::fingerprint(&f).with_context(|| format!("cannot stat {}", f.display()))?;
             stamped.push((f, fp));
         }
-        let mut held = Vec::new();
-        let mut placed = None;
-        {
-            let journal = self.journal();
-            for (f, fp) in stamped {
-                match journal.already_processed(&f, fp) {
-                    Some(prev) => placed = Some(prev.dst.clone()),
-                    None => held.push(HeldFile::new(&f, fp)),
-                }
-            }
-        }
+        // Files placed before are kept: applying the item replaces their earlier placement
+        // (see `replace_previous`).
+        let held: Vec<HeldFile> = stamped
+            .iter()
+            .map(|(f, fp)| HeldFile::new(f, *fp))
+            .collect();
         if held.is_empty() {
-            match placed {
-                Some(dst) => bail!(
-                    "{} was already placed at {}; run `afrs undo` first to place it again",
-                    abs.display(),
-                    dst.display()
-                ),
-                None => bail!("{} holds no files", abs.display()),
-            }
+            bail!("{} holds no files", abs.display());
         }
         Ok(ReviewItem {
             id: 0,
@@ -986,12 +975,80 @@ impl Engine {
     pub fn import(&self, path: &Path, fix: &Fix) -> Result<(Plan, Vec<Event>)> {
         let item = self.manual_item(path, Some(fix.kind))?;
         let plan = self.preview_item(&item, fix)?;
+        self.replace_previous(&item)?;
         let (events, done) = self.place_plan(&item, &plan, fix.kind)?;
         if done {
             // It may have been waiting in the review queue.
             self.review().release(&item.files)?;
         }
         Ok((plan, events))
+    }
+
+    /// Journal batches that placed any of the item's files as they are now (same path, size
+    /// and mtime, destination still there), oldest first.
+    pub fn previous_batches(&self, item: &ReviewItem) -> Vec<u64> {
+        let journal = self.journal();
+        let mut batches: Vec<u64> = item
+            .files
+            .iter()
+            .filter_map(|f| journal.already_processed(&f.path, (f.size, f.mtime_ns)))
+            .map(|e| e.batch)
+            .collect();
+        batches.sort_unstable();
+        batches.dedup();
+        batches
+    }
+
+    /// Where the item's files were placed before (empty if never).
+    pub fn previous_placements(&self, item: &ReviewItem) -> Vec<PathBuf> {
+        let journal = self.journal();
+        item.files
+            .iter()
+            .filter_map(|f| journal.already_processed(&f.path, (f.size, f.mtime_ns)))
+            .map(|e| e.dst.clone())
+            .collect()
+    }
+
+    /// Does `path` (a file, or a folder at any depth) hold a file that was never placed, or
+    /// whose placement is gone? Partial downloads and hidden files do not count. Stops at the
+    /// first one.
+    pub fn holds_unplaced(&self, path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.is_file() {
+            if is_hidden(path) || is_partial(path) {
+                return false;
+            }
+            return journal::fingerprint(path)
+                .is_none_or(|fp| self.journal().already_processed(path, fp).is_none());
+        }
+        if !meta.is_dir() {
+            return false;
+        }
+        let Ok(rd) = fs::read_dir(path) else {
+            return false;
+        };
+        rd.flatten()
+            .filter(|e| !is_hidden(&e.path()))
+            .any(|e| self.holds_unplaced(&e.path()))
+    }
+
+    /// Re-import: undo the earlier placement of a hand-added item's files (whole batches,
+    /// like `afrs undo`, so their sidecars go too) before it is placed again.
+    fn replace_previous(&self, item: &ReviewItem) -> Result<()> {
+        if item.reason != HoldReason::Manual {
+            return Ok(());
+        }
+        for batch in self.previous_batches(item) {
+            let undone = self.undo_batch(batch)?;
+            tracing::info!(
+                "{}: undid {} earlier operation(s) to import it again",
+                item.unit.display(),
+                undone.len()
+            );
+        }
+        Ok(())
     }
 
     /// Forget a held item and run automatic identification on it again.

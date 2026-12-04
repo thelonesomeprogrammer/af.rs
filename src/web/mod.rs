@@ -278,7 +278,7 @@ fn query(q: Option<String>) -> Form {
 async fn queue_page(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
     let q = query(q);
     with_engine(&st, move |e| {
-        let list = api::item_list(e.review().items(), field(&q, "page"));
+        let list = api::item_list(e.review().items(), field(&q, "page"), field(&q, "q"));
         ok(pages::queue(&list, field(&q, "msg")))
     })
     .await
@@ -287,7 +287,11 @@ async fn queue_page(State(st): State<AppState>, RawQuery(q): RawQuery) -> Respon
 async fn api_items(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
     let q = query(q);
     with_engine(&st, move |e| {
-        json(&api::item_list(e.review().items(), field(&q, "page")))
+        json(&api::item_list(
+            e.review().items(),
+            field(&q, "page"),
+            field(&q, "q"),
+        ))
     })
     .await
 }
@@ -295,7 +299,14 @@ async fn api_items(State(st): State<AppState>, RawQuery(q): RawQuery) -> Respons
 async fn api_entries(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
     let q = query(q);
     with_engine(&st, move |e| match api::resolve_dir(e, field(&q, "dir")) {
-        Some((dir, input)) => json(&api::entry_list(e, &dir, &input, field(&q, "page"))),
+        Some((dir, input)) => json(&api::entry_list(
+            e,
+            &dir,
+            &input,
+            field(&q, "page"),
+            field(&q, "q"),
+            flag(&q, "unplaced"),
+        )),
         None => json_error(StatusCode::NOT_FOUND, "not a folder inside a watch input"),
     })
     .await
@@ -304,7 +315,11 @@ async fn api_entries(State(st): State<AppState>, RawQuery(q): RawQuery) -> Respo
 async fn api_history(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
     let q = query(q);
     with_engine(&st, move |e| {
-        json(&api::history_list(e.journal().entries(), field(&q, "page")))
+        json(&api::history_list(
+            e.journal().entries(),
+            field(&q, "page"),
+            field(&q, "q"),
+        ))
     })
     .await
 }
@@ -316,7 +331,15 @@ async fn item_page(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> 
     with_engine(&st, move |e| match e.review().get(id).cloned() {
         Some(it) => {
             let fix = pages::initial_fix(&it);
-            ok(pages::item(&it, e.item_output(&it), &fix, None, None))
+            let before = e.previous_placements(&it);
+            ok(pages::item(
+                &it,
+                e.item_output(&it),
+                &before,
+                &fix,
+                None,
+                None,
+            ))
         }
         None => html(StatusCode::NOT_FOUND, pages::not_found()),
     })
@@ -325,10 +348,7 @@ async fn item_page(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> 
 
 async fn add_get(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
     let q = query(q);
-    with_engine(&st, move |e| {
-        add_page(e, field(&q, "dir"), field(&q, "page"), None)
-    })
-    .await
+    with_engine(&st, move |e| add_page(e, &q, None)).await
 }
 
 async fn add_post(State(st): State<AppState>, body: String) -> Response {
@@ -337,29 +357,39 @@ async fn add_post(State(st): State<AppState>, body: String) -> Response {
         let path = field(&form, "path").map(str::trim).unwrap_or_default();
         let kind = field(&form, "kind").and_then(|k| k.parse().ok());
         if path.is_empty() {
-            return add_page(e, None, None, Some("Enter the path of a file or folder."));
+            return add_page(e, &[], Some("Enter the path of a file or folder."));
         }
         match e.add_manual(std::path::Path::new(path), kind) {
             Ok(id) => redirect(&format!("/item/{id}")),
             Err(err) => {
                 let parent = std::path::Path::new(path)
                     .parent()
-                    .map(|p| p.display().to_string());
-                add_page(e, parent.as_deref(), None, Some(&format!("{err:#}")))
+                    .map(|p| vec![("dir".to_string(), p.display().to_string())])
+                    .unwrap_or_default();
+                add_page(e, &parent, Some(&format!("{err:#}")))
             }
         }
     })
     .await
 }
 
-/// `GET /add`: the watch folders, or one page of a folder inside a watch input (`dir`).
-/// Paths outside the watch inputs are never listed.
-fn add_page(e: &Engine, dir: Option<&str>, page: Option<&str>, error: Option<&str>) -> Response {
+/// `GET /add`: the watch folders, or one page of a folder inside a watch input (`dir`),
+/// filtered by `q` and `unplaced`. Paths outside the watch inputs are never listed.
+fn add_page(e: &Engine, q: &[(String, String)], error: Option<&str>) -> Response {
     let watches: Vec<_> = e
         .watch_folders()
         .map(|(i, o, k)| (i.to_path_buf(), o.to_path_buf(), k))
         .collect();
-    let list = api::resolve_dir(e, dir).map(|(d, input)| api::entry_list(e, &d, &input, page));
+    let list = api::resolve_dir(e, field(q, "dir")).map(|(d, input)| {
+        api::entry_list(
+            e,
+            &d,
+            &input,
+            field(q, "page"),
+            field(q, "q"),
+            flag(q, "unplaced"),
+        )
+    });
     let status = if error.is_some() {
         StatusCode::UNPROCESSABLE_ENTITY
     } else {
@@ -371,7 +401,7 @@ fn add_page(e: &Engine, dir: Option<&str>, page: Option<&str>, error: Option<&st
 async fn history_page(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
     let q = query(q);
     with_engine(&st, move |e| {
-        let list = api::history_list(e.journal().entries(), field(&q, "page"));
+        let list = api::history_list(e.journal().entries(), field(&q, "page"), field(&q, "q"));
         ok(pages::history(&list, field(&q, "msg"), None))
     })
     .await
@@ -402,7 +432,11 @@ async fn history_undo(
                 ))
             )),
             Err(err) => {
-                let list = api::history_list(e.journal().entries(), field(&form, "page"));
+                let list = api::history_list(
+                    e.journal().entries(),
+                    field(&form, "page"),
+                    field(&form, "q"),
+                );
                 html(
                     StatusCode::CONFLICT,
                     pages::history(&list, None, Some(&format!("{err:#}"))),
@@ -454,13 +488,24 @@ fn fix_from(form: &[(String, String)], default_kind: crate::config::Kind) -> Fix
     }
 }
 
-/// `page=N&` for the list page a form came from (empty for the first page).
+/// `page=N&q=...&` for the list page a form came from (empty for the unfiltered first page).
 fn page_param(form: &[(String, String)]) -> String {
-    field(form, "page")
+    let page = field(form, "page")
         .and_then(|p| p.trim().parse::<usize>().ok())
         .filter(|&p| p > 1)
         .map(|p| format!("page={p}&"))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let q = field(form, "q")
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("q={}&", url_encode(q)))
+        .unwrap_or_default();
+    page + &q
+}
+
+/// Is a checkbox-style query flag set (`1`, `on`, ...; not `0` or empty)?
+fn flag(q: &[(String, String)], key: &str) -> bool {
+    field(q, key).is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// Back to the list, on the page the form came from (if any).
@@ -479,10 +524,11 @@ fn item_action(e: &Engine, id: u64, action: &str, form: &[(String, String)]) -> 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let output = e.item_output(&item).map(|p| p.to_path_buf());
+    let before = e.previous_placements(&item);
     let form_page = |status: StatusCode, fix: &Fix, msg: &str| {
         html(
             status,
-            pages::item(&item, output.as_deref(), fix, None, Some(msg)),
+            pages::item(&item, output.as_deref(), &before, fix, None, Some(msg)),
         )
     };
     match action {
@@ -496,6 +542,7 @@ fn item_action(e: &Engine, id: u64, action: &str, form: &[(String, String)]) -> 
                 ok(pages::item(
                     &item,
                     output.as_deref(),
+                    &before,
                     &shown,
                     Some(&plan),
                     None,

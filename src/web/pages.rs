@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use maud::{DOCTYPE, Markup, html};
 
-use super::api::{EntryList, HistoryList, ItemCard, ItemList, dir_href};
+use super::api::{EntryList, HistoryBatch, HistoryList, ItemCard, ItemList, dir_href};
 use super::util::{PER_PAGE, rel, url_encode};
 use crate::config::Kind;
 use crate::meta::Lookup;
@@ -117,7 +117,71 @@ pub fn pager(page: usize, pages: usize, total: usize, href: impl Fn(usize) -> St
     }
 }
 
-fn count_heading(total: usize) -> String {
+/// `&q=...` for a pager link of a filtered list (empty without a search).
+fn q_param(q: &str) -> String {
+    if q.is_empty() {
+        String::new()
+    } else {
+        format!("&q={}", url_encode(q))
+    }
+}
+
+/// The search form above a list: a plain GET form (`app.js` filters as you type).
+/// `hidden` are extra fields to keep (the folder being browsed); `unplaced` adds the
+/// "Not placed only" checkbox, with its current state.
+fn search_bar(
+    action: &str,
+    q: &str,
+    placeholder: &str,
+    hidden: &[(&str, &str)],
+    unplaced: Option<bool>,
+) -> Markup {
+    let filtered = !q.is_empty() || unplaced == Some(true);
+    let clear = match hidden {
+        [] => action.to_string(),
+        _ => format!(
+            "{action}?{}",
+            hidden
+                .iter()
+                .map(|(k, v)| format!("{k}={}", url_encode(v)))
+                .collect::<Vec<_>>()
+                .join("&")
+        ),
+    };
+    html! {
+        form.search #search method="get" action=(action) role="search" {
+            @for (k, v) in hidden {
+                input type="hidden" name=(k) value=(v);
+            }
+            input type="search" name="q" value=(q) placeholder=(placeholder)
+                aria-label="Search" autocomplete="off";
+            @if let Some(on) = unplaced {
+                label.check {
+                    input type="checkbox" name="unplaced" value="1" checked[on];
+                    " Not placed only"
+                }
+            }
+            button type="submit" { "Search" }
+            @if filtered {
+                a.btn.ghost.clear href=(clear) { "Clear" }
+            }
+        }
+    }
+}
+
+fn no_matches(q: &str) -> Markup {
+    html! {
+        p.panel.muted.no-matches {
+            @if q.is_empty() { "Nothing matches this filter." }
+            @else { "No matches for “" (q) "”." }
+        }
+    }
+}
+
+fn count_heading(total: usize, q: &str) -> String {
+    if !q.is_empty() {
+        return format!("{total} matching item{}", plural(total));
+    }
     format!(
         "{total} item{} need{} attention",
         if total == 1 { "" } else { "s" },
@@ -130,12 +194,13 @@ fn plural(n: usize) -> &'static str {
 }
 
 /// One review item as a card (`app.js` builds the same markup).
-fn card(c: &ItemCard, page: usize) -> Markup {
+fn card(c: &ItemCard, page: usize, q: &str) -> Markup {
     let id = c.id;
     let action = |what: &str, label: &str, class: &str, title: &str| {
         html! {
             form.inline method="post" action={ "/item/" (id) "/" (what) } {
                 input type="hidden" name="page" value=(page);
+                @if !q.is_empty() { input type="hidden" name="q" value=(q); }
                 button type="submit" class=(class) title=(title) { (label) }
             }
         }
@@ -189,7 +254,7 @@ fn card(c: &ItemCard, page: usize) -> Markup {
 pub fn queue(list: &ItemList, msg: Option<&str>) -> Markup {
     let body = html! {
         (flash(msg, "ok"))
-        @if list.total == 0 {
+        @if list.total == 0 && list.q.is_empty() {
             section.empty {
                 div.empty-mark { "✓" }
                 h1 { "Nothing needs attention" }
@@ -202,12 +267,18 @@ pub fn queue(list: &ItemList, msg: Option<&str>) -> Markup {
             }
         } @else {
             div.page-head {
-                h1 #count { (count_heading(list.total)) }
+                h1 #count { (count_heading(list.total, &list.q)) }
                 p.muted { "Fix the details, retry the automatic match, or dismiss what should be left alone." }
             }
-            div #list data-api="/api/items" {
-                div.cards { @for c in &list.items { (card(c, list.page)) } }
-                (pager(list.page, list.pages, list.total, |n| format!("/?page={n}")))
+            (search_bar("/", &list.q, "Search name, kind, reason, details…", &[], None))
+            div #list data-api="/api/items" data-q=(list.q) {
+                @if list.total == 0 {
+                    (no_matches(&list.q))
+                } @else {
+                    div.cards { @for c in &list.items { (card(c, list.page, &list.q)) } }
+                }
+                @let q = q_param(&list.q);
+                (pager(list.page, list.pages, list.total, |n| format!("/?page={n}{q}")))
             }
         }
     };
@@ -233,6 +304,7 @@ pub fn initial_fix(item: &ReviewItem) -> Fix {
 pub fn item(
     item: &ReviewItem,
     output: Option<&Path>,
+    previous: &[PathBuf],
     fix: &Fix,
     plan: Option<&Plan>,
     error: Option<&str>,
@@ -267,6 +339,21 @@ pub fn item(
                     details.files open[n <= 3] {
                         summary { (n) " source file" (plural(n)) }
                         ul { @for f in &item.files { li { code { (f.path.display()) } } } }
+                    }
+                    @if !previous.is_empty() {
+                        div.note.warn.replaces {
+                            "Already placed at "
+                            @for (i, p) in previous.iter().enumerate() {
+                                @if i > 0 { ", " }
+                                code {
+                                    @match output {
+                                        Some(o) => (rel(p, o)),
+                                        None => (p.display()),
+                                    }
+                                }
+                            }
+                            ". " b { "Apply" } " replaces that placement: it is undone first."
+                        }
                     }
                 }
                 @if let Some(plan) = plan {
@@ -428,10 +515,14 @@ pub fn add(
                     a.btn.ghost href=(l.up) { "↑ Up" }
                     code { (l.dir) }
                 }
-                @if l.total == 0 {
+                @let filtered = !l.q.is_empty() || l.unplaced;
+                @if l.total == 0 && !filtered {
                     p.panel.muted { "This folder is empty." }
                 } @else {
-                    div #list data-api="/api/entries" data-dir=(l.dir) {
+                    (search_bar("/add", &l.q, "Search this folder…", &[("dir", &l.dir)], Some(l.unplaced)))
+                    div #list data-api="/api/entries" data-dir=(l.dir) data-q=(l.q)
+                        data-unplaced=[l.unplaced.then_some("1")] {
+                        @if l.total == 0 { (no_matches(&l.q)) }
                         ul.rows {
                             @for e in &l.entries {
                                 li class={ "row " (if e.dir { "dir" } else { "file" }) } {
@@ -447,12 +538,13 @@ pub fn add(
                                             None => span.chip.new { "new" },
                                         }
                                     }
-                                    (import_form(&e.path, e.dir))
+                                    (import_form(&e.path, e.dir, e.placed))
                                 }
                             }
                         }
                         @let dir = url_encode(&l.dir);
-                        (pager(l.page, l.pages, l.total, |n| format!("/add?dir={dir}&page={n}")))
+                        @let extra = format!("{}{}", q_param(&l.q), if l.unplaced { "&unplaced=1" } else { "" });
+                        (pager(l.page, l.pages, l.total, |n| format!("/add?dir={dir}&page={n}{extra}")))
                     }
                 }
             },
@@ -469,11 +561,44 @@ pub fn add(
     layout("Add item", Nav::Add, body)
 }
 
-fn import_form(path: &str, dir: bool) -> Markup {
+fn import_form(path: &str, dir: bool, placed: bool) -> Markup {
     html! {
         form.inline method="post" action="/add" {
             input type="hidden" name="path" value=(path);
-            button.small type="submit" { @if dir { "Import folder" } @else { "Import" } }
+            @if placed {
+                button.small type="submit" title="Import it again with new details; the earlier placement is undone when you apply" { "Re-import" }
+            } @else {
+                button.small type="submit" { @if dir { "Import folder" } @else { "Import" } }
+            }
+        }
+    }
+}
+
+/// One undoable batch of the history (`app.js` builds the same markup).
+fn history_card(b: &HistoryBatch, page: usize, q: &str) -> Markup {
+    html! {
+        article.card {
+            div.card-head {
+                span.card-title title=(b.title) { (b.title) }
+                span.ago { (b.ago) }
+            }
+            div.badges { span.badge.kind { (b.action) } }
+            ul.moves {
+                @for (src, dst) in &b.moves {
+                    li {
+                        code.src title=(src) { (src) }
+                        span.arrow { "↓" }
+                        code.dst title=(dst) { (dst) }
+                    }
+                }
+            }
+            div.actions {
+                form.inline method="post" action={ "/history/" (b.batch) "/undo" } {
+                    input type="hidden" name="page" value=(page);
+                    @if !q.is_empty() { input type="hidden" name="q" value=(q); }
+                    button.danger type="submit" title="Revert this batch" { "Undo" }
+                }
+            }
         }
     }
 }
@@ -490,39 +615,22 @@ pub fn history(list: &HistoryList, msg: Option<&str>, error: Option<&str>) -> Ma
                 " removes the library copy (or moves the file back), like " code { "afrs undo" } "."
             }
         }
-        @if list.total == 0 {
+        @if list.total == 0 && list.q.is_empty() {
             section.empty {
                 h1 { "Nothing placed yet" }
                 p.muted { "Operations show up here as soon as files are processed." }
             }
         } @else {
-            div.cards {
-                @for b in &list.batches {
-                    article.card {
-                        div.card-head {
-                            span.card-title title=(b.title) { (b.title) }
-                            span.ago { (b.ago) }
-                        }
-                        div.badges { span.badge.kind { (b.action) } }
-                        ul.moves {
-                            @for (src, dst) in &b.moves {
-                                li {
-                                    code.src title=(src) { (src) }
-                                    span.arrow { "↓" }
-                                    code.dst title=(dst) { (dst) }
-                                }
-                            }
-                        }
-                        div.actions {
-                            form.inline method="post" action={ "/history/" (b.batch) "/undo" } {
-                                input type="hidden" name="page" value=(list.page);
-                                button.danger type="submit" title="Revert this batch" { "Undo" }
-                            }
-                        }
-                    }
+            (search_bar("/history", &list.q, "Search source or destination…", &[], None))
+            div #list data-api="/api/history" data-q=(list.q) {
+                @if list.total == 0 {
+                    (no_matches(&list.q))
+                } @else {
+                    div.cards { @for b in &list.batches { (history_card(b, list.page, &list.q)) } }
                 }
+                @let q = q_param(&list.q);
+                (pager(list.page, list.pages, list.total, |n| format!("/history?page={n}{q}")))
             }
-            (pager(list.page, list.pages, list.total, |n| format!("/history?page={n}")))
         }
     };
     layout("History", Nav::History, body)
