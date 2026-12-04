@@ -12,7 +12,7 @@ use common::*;
 fn start(s: &Sandbox, password: Option<&str>) -> (SocketAddr, Arc<Mutex<Engine>>) {
     s.write_config(
         "uncertain = \"hold\"",
-        "[metadata]\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"tv\"\n",
+        "[metadata]\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"tv\"\n",
     );
     let cfg = Config::load(Some(&s.config_path()), |_| None).unwrap();
     let mut engine = Engine::new(cfg, None).unwrap();

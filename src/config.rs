@@ -95,6 +95,9 @@ pub struct Metadata {
     pub language: String,
     /// Base URL of a rreading-glasses instance used for book metadata. Empty disables lookups.
     pub books_url: String,
+    /// Audible marketplace used for audiobook metadata: us, uk, de, fr, ca, au, it, es, in,
+    /// jp. Empty disables Audible lookups.
+    pub audible_region: String,
     /// HTTP timeout for metadata lookups.
     pub timeout_secs: u64,
     /// How long cached metadata responses stay valid.
@@ -108,6 +111,7 @@ impl Default for Metadata {
             tmdb_url: "https://api.themoviedb.org/3".into(),
             language: "en-US".into(),
             books_url: "https://api.bookinfo.pro".into(),
+            audible_region: "us".into(),
             timeout_secs: 15,
             cache_ttl_hours: 168,
         }
@@ -356,6 +360,10 @@ impl Config {
         if let Some(v) = env("AF_BOOKS_URL") {
             // An explicitly empty value disables book lookups.
             self.metadata.books_url = v.trim().to_string();
+        }
+        if let Some(v) = env("AF_AUDIBLE_REGION") {
+            // An explicitly empty value disables Audible lookups.
+            self.metadata.audible_region = v.trim().to_ascii_lowercase();
         }
 
         match (get("AF_INPUT"), get("AF_OUTPUT")) {

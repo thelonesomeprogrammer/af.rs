@@ -13,7 +13,7 @@ fn config(s: &Sandbox, url: &str, key: Option<&str>) {
     s.write_config(
         "action = \"hardlink\"",
         &format!(
-            "[metadata]\n{key}tmdb_url = \"{url}\"\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"auto\"\n"
+            "[metadata]\n{key}tmdb_url = \"{url}\"\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"auto\"\n"
         ),
     );
 }

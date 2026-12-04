@@ -1073,7 +1073,10 @@ fn is_book_dir(dir: &Path, rel: &Path, kind: Kind) -> bool {
                 audio.extend(a);
             }
         }
-    } else if audio.len() >= 2 && audio.iter().all(|p| is_single_file_book(p)) {
+    } else if audio.len() >= 2
+        && audio.iter().all(|p| is_single_file_book(p))
+        && !parts_of_one_book(&audio)
+    {
         return false;
     }
     if audio.is_empty() {
@@ -1083,6 +1086,52 @@ fn is_book_dir(dir: &Path, rel: &Path, kind: Kind) -> bool {
         return crate::audiobook::looks_like_audiobook(rel, &audio);
     }
     true
+}
+
+/// Are these `.m4b` files numbered parts of one book rather than separate books? The album
+/// tags of the first and last file decide when both have one (same book or not). Otherwise
+/// the names do: they differ only in numbering (`001 - Oathbringer.m4b`,
+/// `002 - Oathbringer.m4b`, or just `01.m4b`, `02.m4b`), or most are chapter files.
+fn parts_of_one_book(audio: &[PathBuf]) -> bool {
+    let album = |p: &Path| {
+        crate::meta::embedded::audio_info(p)
+            .ok()
+            .and_then(|i| i.meta.title)
+            .map(|t| crate::meta::norm(&t))
+            .filter(|t| !t.is_empty())
+    };
+    if let (Some(a), Some(b)) = (audio.first(), audio.last())
+        && let (Some(a), Some(b)) = (album(a), album(b))
+    {
+        return a == b;
+    }
+    let stems: Vec<&str> = audio
+        .iter()
+        .filter_map(|p| p.file_stem()?.to_str())
+        .collect();
+    let mut bases = stems.iter().map(|s| unnumbered(s));
+    let first = bases.next();
+    if first.is_some() && bases.all(|b| Some(&b) == first.as_ref()) {
+        return true;
+    }
+    let chapters = stems
+        .iter()
+        .filter(|s| crate::audiobook::chapter_name(s))
+        .count();
+    chapters * 2 >= stems.len()
+}
+
+/// A file stem without its numbering: `001 - Oathbringer`, `Oathbringer Part 2` and
+/// `Oathbringer (03)` all become `oathbringer`.
+fn unnumbered(stem: &str) -> String {
+    use std::sync::LazyLock;
+    static NUM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:part|pt|track|chapter|ch|disc|disk|cd|file)?[\s._-]*\d+(?:\s*of\s*\d+)?\b",
+        )
+        .unwrap()
+    });
+    crate::meta::norm(&NUM.replace_all(stem, " "))
 }
 
 fn is_hidden(p: &Path) -> bool {
@@ -1096,4 +1145,66 @@ pub fn is_partial(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| PARTIAL_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+#[cfg(test)]
+mod book_dir_tests {
+    use super::*;
+
+    fn dir_with(names: &[&str]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for n in names {
+            fs::write(d.path().join(n), b"").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn numbered_m4b_parts_are_one_book() {
+        let d = dir_with(&[
+            "001 - Oathbringer.m4b",
+            "002 - Oathbringer.m4b",
+            "140 - Oathbringer.m4b",
+            "Oathbringer.cue",
+            "Oathbringer.jpg",
+        ]);
+        let rel = Path::new("Brandon Sanderson - Oathbringer.M4B");
+        assert!(is_book_dir(d.path(), rel, Kind::Auto));
+        assert!(is_book_dir(d.path(), rel, Kind::Audiobook));
+        let d = dir_with(&["01.m4b", "02.m4b"]);
+        assert!(is_book_dir(d.path(), Path::new("Book"), Kind::Auto));
+        let d = dir_with(&["Chapter 1.m4b", "Chapter 2 - Into the Storm.m4b"]);
+        assert!(is_book_dir(d.path(), Path::new("Book"), Kind::Auto));
+    }
+
+    #[test]
+    fn different_m4b_books_stay_separate() {
+        let d = dir_with(&["Mistborn.m4b", "The Well of Ascension.m4b"]);
+        assert!(!is_book_dir(
+            d.path(),
+            Path::new("Brandon Sanderson"),
+            Kind::Auto
+        ));
+        let d = dir_with(&[
+            "Book 1 - Mistborn.m4b",
+            "Book 2 - The Well of Ascension.m4b",
+        ]);
+        assert!(!is_book_dir(
+            d.path(),
+            Path::new("Brandon Sanderson"),
+            Kind::Audiobook
+        ));
+    }
+
+    #[test]
+    fn numbering_is_removed() {
+        assert_eq!(unnumbered("001 - Oathbringer"), "oathbringer");
+        assert_eq!(unnumbered("Oathbringer Part 2 of 5"), "oathbringer");
+        assert_eq!(unnumbered("Oathbringer (03)"), "oathbringer");
+        assert_eq!(unnumbered("07"), "");
+        assert_ne!(
+            unnumbered("Book 1 - Mistborn"),
+            unnumbered("Book 2 - Hero of Ages")
+        );
+    }
 }

@@ -10,7 +10,7 @@ use common::*;
 fn books_config(s: &Sandbox) {
     s.write_config(
         "uncertain = \"hold\"",
-        "[metadata]\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"auto\"\n",
+        "[metadata]\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"auto\"\n",
     );
 }
 
@@ -59,7 +59,7 @@ fn import_releases_a_held_item_and_rejects_outside_paths() {
     let s = Sandbox::new();
     s.write_config(
         "uncertain = \"hold\"",
-        "[metadata]\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"tv\"\n",
+        "[metadata]\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"tv\"\n",
     );
     let f = s.file("random_video.mkv", b"1");
     let mut e = engine(&s);

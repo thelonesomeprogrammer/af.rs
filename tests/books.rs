@@ -63,7 +63,7 @@ const WAY_OF_KINGS_OPF: &str = r#"
 fn offline(s: &Sandbox, kind: &str) {
     s.write_config(
         "action = \"hardlink\"",
-        &format!("[metadata]\nbooks_url = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"{kind}\"\n"),
+        &format!("[metadata]\nbooks_url = \"\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"{kind}\"\n"),
     );
 }
 
@@ -381,7 +381,7 @@ async fn readinglasses_isbn_redirect_chain() {
     s.write_config(
         "action = \"copy\"",
         &format!(
-            "[metadata]\nbooks_url = \"{}\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"ebook\"\nformat = \"{{author}}/{{series}} {{series_index}} - {{title}} ({{year}})\"\n",
+            "[metadata]\nbooks_url = \"{}\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"ebook\"\nformat = \"{{author}}/{{series}} {{series_index}} - {{title}} ({{year}})\"\n",
             server.uri()
         ),
     );
@@ -435,7 +435,7 @@ async fn readinglasses_search_for_audiobook() {
     s.write_config(
         "action = \"copy\"",
         &format!(
-            "[metadata]\nbooks_url = \"{}\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"audiobook\"\nformat = \"{{author}}/{{title}} ({{year}})/\"\n",
+            "[metadata]\nbooks_url = \"{}\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"audiobook\"\nformat = \"{{author}}/{{title}} ({{year}})/\"\n",
             server.uri()
         ),
     );
@@ -461,7 +461,7 @@ async fn complete_embedded_metadata_is_placed_without_a_lookup_match() {
     s.write_config(
         "action = \"copy\"\nuncertain = \"hold\"",
         &format!(
-            "[metadata]\nbooks_url = \"{}\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"auto\"\n",
+            "[metadata]\nbooks_url = \"{}\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"auto\"\n",
             server.uri()
         ),
     );
@@ -491,5 +491,108 @@ async fn complete_embedded_metadata_is_placed_without_a_lookup_match() {
         ],
         "{}",
         stderr(&o)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readinglasses_asin_404_and_null_lists_fall_through_to_search() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/book/asin/B076PQ2YBK"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .and(query_param("q", "Oathbringer Brandon Sanderson"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{"workId": 3}])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/work/3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ForeignId": 3, "Title": "Oathbringer", "ReleaseDate": "2017-11-14",
+            "Authors": [{"Name": "Brandon Sanderson", "Works": null}], "Series": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let s = Sandbox::new();
+    s.write_config(
+        "action = \"copy\"",
+        &format!(
+            "[metadata]\nbooks_url = \"{}\"\naudible_region = \"\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"audiobook\"\nformat = \"{{author}}/{{title}} ({{year}})/\"\n",
+            server.uri()
+        ),
+    );
+    // The author tag also names the narrators.
+    s.file(
+        "Brandon Sanderson, Michael Kramer - Oathbringer [B076PQ2YBK].m4b",
+        b"m4b",
+    );
+    let o = s.afrs(&["run"]);
+    assert_ok(&o);
+    assert_eq!(
+        s.library(),
+        [
+            "Brandon Sanderson/Oathbringer (2017)/Brandon Sanderson, Michael Kramer - Oathbringer [B076PQ2YBK].m4b"
+        ],
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audible_search_for_numbered_m4b_parts() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/1.0/catalog/products"))
+        .and(query_param("title", "Oathbringer"))
+        .and(query_param("author", "Brandon Sanderson"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "products": [{
+                "asin": "B076PQ2YBK", "title": "Oathbringer", "format_type": "unabridged",
+                "authors": [{"name": "Brandon Sanderson"}],
+                "narrators": [{"name": "Michael Kramer"}, {"name": "Kate Reading"}],
+                "series": [{"title": "The Stormlight Archive", "sequence": "3"}],
+                "release_date": "2017-11-14"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // The book server is not asked once Audible has matched.
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let s = Sandbox::new();
+    s.write_config(
+        "action = \"copy\"\nuncertain = \"hold\"",
+        &format!(
+            "[metadata]\nbooks_url = \"{0}\"\naudible_region = \"{0}\"\n\n[[watch]]\ninput = \"$IN\"\noutput = \"$OUT\"\nkind = \"auto\"\nformat = \"{{author}}/{{series}}/{{series_index}} - {{title}} ({{year}})/\"\n",
+            server.uri()
+        ),
+    );
+    let dir = "Brandon Sanderson - Oathbringer.M4B";
+    for i in 1..=12 {
+        s.file(&format!("{dir}/{i:03} - Oathbringer.m4b"), b"m4b");
+    }
+    s.file(&format!("{dir}/Oathbringer.jpg"), b"jpg");
+    let o = s.afrs(&["run"]);
+    assert_ok(&o);
+    let lib = s.library();
+    assert_eq!(lib.len(), 13, "{lib:?}\n{}", stderr(&o));
+    let base = "Brandon Sanderson/The Stormlight Archive/3 - Oathbringer (2017)";
+    assert!(lib.iter().all(|f| f.starts_with(base)), "{lib:?}");
+    assert!(
+        lib.contains(&format!("{base}/012 - Oathbringer.m4b")),
+        "{lib:?}"
     );
 }
