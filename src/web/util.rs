@@ -153,6 +153,25 @@ pub fn rel(p: &std::path::Path, base: &std::path::Path) -> String {
     p.strip_prefix(base).unwrap_or(p).display().to_string()
 }
 
+/// The words of a search query, lowercased (empty: no filter).
+pub fn search_terms(q: Option<&str>) -> Vec<String> {
+    q.unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Does every search word occur (case-insensitively) in at least one of `fields`?
+pub fn matches<S: AsRef<str>>(terms: &[String], fields: &[S]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let hay: Vec<String> = fields.iter().map(|f| f.as_ref().to_lowercase()).collect();
+    terms
+        .iter()
+        .all(|t| hay.iter().any(|h| h.contains(t.as_str())))
+}
+
 /// "3 min ago" for a Unix timestamp.
 pub fn ago(ts: u64) -> String {
     let now = std::time::SystemTime::now()
@@ -198,6 +217,16 @@ mod tests {
         assert_eq!(url_host("http://nas:8080/item/1"), Some("nas:8080"));
         assert_eq!(url_host("https://x.example"), Some("x.example"));
         assert_eq!(url_host("nonsense"), None);
+    }
+
+    #[test]
+    fn search() {
+        let t = search_terms(Some("  office  S02 "));
+        assert_eq!(t, ["office", "s02"]);
+        assert!(matches(&t, &["The Office", "The.Office.S02E01.mkv"]));
+        assert!(!matches(&t, &["The Office"]));
+        assert!(matches(&search_terms(None), &["anything"]));
+        assert!(matches(&search_terms(Some("")), &[] as &[&str]));
     }
 
     #[test]

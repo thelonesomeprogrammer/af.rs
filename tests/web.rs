@@ -526,3 +526,141 @@ async fn concurrent_runs_place_a_file_once() {
     assert_eq!(engine.journal().entries().len(), 1);
     assert_eq!(s.library(), ["Known Film (1999)/Known Film (1999).mkv"]);
 }
+
+#[test]
+fn lists_are_searchable() {
+    let s = Sandbox::new();
+    for i in 0..11 {
+        s.file(&format!("unknown{i:02}.mkv"), b"1");
+    }
+    s.file("Holiday Video.mkv", b"1");
+    let (addr, engine) = start(&s, None);
+    let origin = format!("http://{addr}");
+
+    // Review queue: filtered before paging, and the pager keeps the search.
+    let (st, html) = get(addr, "/?q=UNKNOWN", None);
+    assert_eq!(st, 200);
+    assert!(html.contains("11 matching items"), "{html}");
+    assert!(html.contains("type=\"search\""), "{html}");
+    assert!(html.contains("href=\"/?page=2&amp;q=UNKNOWN\""), "{html}");
+    let (_, html) = get(addr, "/?q=holiday+video", None);
+    assert_eq!(cards(&html), 1);
+    let (_, html) = get(addr, "/?q=nothing-like-this", None);
+    assert_eq!(cards(&html), 0);
+    assert!(html.contains("No matches for"), "{html}");
+    let (_, _, _, body) = get_with_headers(addr, "/api/items?q=holiday");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (v["total"].as_u64(), v["q"].as_str()),
+        (Some(1), Some("holiday"))
+    );
+
+    // Acting on a card keeps the search on the way back.
+    let id = v["items"][0]["id"].as_u64().unwrap();
+    let (_, _, loc) = post(
+        addr,
+        &format!("/item/{id}/dismiss"),
+        Some(&origin),
+        "page=1&q=holiday",
+    );
+    assert!(loc.starts_with("/?q=holiday&msg="), "{loc}");
+
+    // History.
+    let place = |name: &str, title: &str| {
+        let fix = afrs::pipeline::Fix {
+            kind: afrs::config::Kind::Movie,
+            vars: vec![("title".into(), title.into())],
+            ..Default::default()
+        };
+        engine.import(&s.input().join(name), &fix).unwrap();
+    };
+    place("unknown00.mkv", "Alpha");
+    place("unknown01.mkv", "Beta");
+    let (_, html) = get(addr, "/history", None);
+    assert_eq!(cards(&html), 2);
+    let (_, html) = get(addr, "/history?q=beta", None);
+    assert_eq!(cards(&html), 1);
+    assert!(html.contains("Beta/Beta.mkv"), "{html}");
+    let (_, _, _, body) = get_with_headers(addr, "/api/history?q=alpha");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["total"], 1);
+
+    // Folder browser, by name.
+    let q = afrs::web::util::url_encode(&s.input().display().to_string());
+    let (_, html) = get(addr, &format!("/add?dir={q}&q=unknown0"), None);
+    assert_eq!(html.matches("<li class=\"row").count(), 10);
+}
+
+#[test]
+fn folder_browser_can_hide_placed_files() {
+    let s = Sandbox::new();
+    let (addr, engine) = start(&s, None);
+    s.file("lib/placed.mkv", b"1");
+    s.file("lib/new.mkv", b"1");
+    s.file("lib/done/a.mkv", b"1");
+    s.file("lib/mixed/b.mkv", b"1");
+    s.file("lib/mixed/c.mkv", b"1");
+    for (f, t) in [
+        ("placed.mkv", "P"),
+        ("done/a.mkv", "A"),
+        ("mixed/b.mkv", "B"),
+    ] {
+        let fix = afrs::pipeline::Fix {
+            kind: afrs::config::Kind::Movie,
+            vars: vec![("title".into(), t.into())],
+            ..Default::default()
+        };
+        engine.import(&s.input().join("lib").join(f), &fix).unwrap();
+    }
+    let dir = s.input().join("lib");
+    let q = afrs::web::util::url_encode(&dir.display().to_string());
+
+    let (_, html) = get(addr, &format!("/add?dir={q}"), None);
+    assert_eq!(html.matches("<li class=\"row").count(), 4);
+    assert!(
+        html.contains("Re-import"),
+        "placed files can be imported again: {html}"
+    );
+
+    let (_, html) = get(addr, &format!("/add?dir={q}&unplaced=1"), None);
+    assert_eq!(html.matches("<li class=\"row").count(), 2, "{html}");
+    assert!(
+        html.contains("new.mkv") && html.contains("mixed/"),
+        "{html}"
+    );
+    assert!(
+        !html.contains(">placed.mkv") && !html.contains("done/"),
+        "{html}"
+    );
+    assert!(
+        html.contains("&amp;unplaced=1"),
+        "browse links keep the filter: {html}"
+    );
+    assert!(html.contains("checked"), "{html}");
+
+    let (_, _, _, body) = get_with_headers(addr, &format!("/api/entries?dir={q}&unplaced=1"));
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (v["total"].as_u64(), v["unplaced"].as_bool()),
+        (Some(2), Some(true))
+    );
+
+    // Re-import a placed file from the browser: it goes to the queue, and Apply replaces
+    // the old placement.
+    let origin = format!("http://{addr}");
+    let p = afrs::web::util::url_encode(&dir.join("placed.mkv").display().to_string());
+    let (st, _, loc) = post(addr, "/add", Some(&origin), &format!("path={p}"));
+    assert_eq!(st, 303, "{loc}");
+    let (_, html) = get(addr, &loc, None);
+    assert!(html.contains("Already placed at"), "{html}");
+    let (st, _, back) = post(
+        addr,
+        &format!("{loc}/apply"),
+        Some(&origin),
+        "kind=movie&k=title&v=Q",
+    );
+    assert_eq!(st, 303, "{back}");
+    let lib = s.library();
+    assert!(lib.contains(&"Q/Q.mkv".to_string()), "{lib:?}");
+    assert!(!lib.contains(&"P/P.mkv".to_string()), "{lib:?}");
+}

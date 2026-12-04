@@ -219,7 +219,7 @@ For each held item you can:
 
 ### Adding an item by hand
 
-Sometimes the metadata provider doesn't know a book, or a download got the wrong name. You can import any file or folder from a watch folder with your own data. Click **+ Add item** in the review UI and browse the watch folders, or paste a path. Then fill in the variables yourself (`title`, `author`, `series`, `series_index`, `year`, ...), **Preview**, and **Apply**. Values detected from the file name and embedded tags are filled in to start from. A folder moves as one unit and keeps its inner layout. While the item waits in the list, automatic processing leaves it alone. **Cancel** sends it back to automatic processing.
+Sometimes the metadata provider doesn't know a book, or a download got the wrong name. You can import any file or folder from a watch folder with your own data. Click **+ Add item** in the review UI and browse the watch folders, or paste a path. Then fill in the variables yourself (`title`, `author`, `series`, `series_index`, `year`, ...), **Preview**, and **Apply**. Values detected from the file name and embedded tags are filled in to start from. A folder moves as one unit and keeps its inner layout. While the item waits in the list, automatic processing leaves it alone. **Cancel** sends it back to automatic processing. Something afrs placed before shows **Re-import**: **Apply** undoes the earlier placement and puts it where you say, and **Cancel** leaves the earlier placement as it was. Tick **Not placed only** to hide what is already in a library. The review list, the folder browser and **History** each have a search bar.
 
 The same works without the web UI:
 
@@ -228,7 +228,7 @@ afrs import "/data/downloads/books/scan_0042.pdf" --kind ebook \
   --set title="The Lost Book" --set author="Jane Doe" --set series="Saga" --set series_index=2
 ```
 
-Detected values are kept unless you `--set` them, and `--set key=` (empty) removes one. Add `--action test` to only print where it would go, `--lookup` to also query the metadata provider with your values, and `--format`/`--dest` to override the naming. The file must be inside a watch input; to add something new, put it there first. Something already placed must be undone (`afrs undo`) before you import it again.
+Detected values are kept unless you `--set` them, and `--set key=` (empty) removes one. Add `--action test` to only print where it would go, `--lookup` to also query the metadata provider with your values, and `--format`/`--dest` to override the naming. The file must be inside a watch input; to add something new, put it there first. Something already placed can be imported again: its earlier placement (with its sidecars) is undone first, only once the new one is about to be placed.
 
 ### History
 
